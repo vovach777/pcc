@@ -190,6 +190,9 @@ static Node *parse_node(void)
 		while (*p && *p != ' ' && *p != '\r' && *p != '\n' && k < 255)
 			n->name[k++] = *p++;
 		n->name[k] = 0;
+		/* "+ ..." -- это список атрибутов узла (n_ap), а не имя */
+		if (strcmp(n->name, "+") == 0)
+			n->name[0] = 0;
 		if (op == 4 && !n->val && n->name[0] &&
 		    (isdigit((unsigned char)n->name[0]) || n->name[0] == '-')) {
 			n->val = strtoll(n->name, NULL, 10);
@@ -320,7 +323,7 @@ static int acc_width(const char *name)
 }
 
 /* разобранная строка данных */
-enum { D_NONE, D_LABEL, D_COMM, D_BYTE, D_WORD, D_FLTF, D_FLTX };
+enum { D_NONE, D_LABEL, D_COMM, D_BYTE, D_WORD, D_FLTF, D_FLTX, D_SKIP };
 struct dline {
 	int kind;
 	char name[64];
@@ -356,11 +359,25 @@ static int parse_data(const char *ln, struct dline *d)
 	d->kind = D_NONE;
 	d->sym[0] = 0;
 	d->width = 0;
-	if (is_label_line(ln)) {
-		i = (int)strcspn(ln, ":\r\n");
+	if ((isalpha((unsigned char)ln[0]) || ln[0] == '_') && strchr(ln, ':')) {
+		/* метка, возможно с содержимым в той же строке: "_sv:/t.=.+4" */
+		const char *c = strchr(ln, ':');
+		const char *p2 = c + 1;
+		i = (int)(c - ln);
 		if (i >= (int)sizeof d->name) i = sizeof d->name - 1;
 		memcpy(d->name, ln, i);
 		d->name[i] = 0;
+		while (*p2 == ' ' || *p2 == '\t') p2++;
+		if (*p2 && *p2 != '\r' && *p2 != '\n' &&
+		    sscanf(p2, ".=.+%lld", &d->val) == 1) {
+			d->kind = D_SKIP;       /* зарезервировать место, данных нет */
+			return 1;
+		}
+		if (strncmp(p2, ".byte ", 6) == 0) {
+			snprintf(d->rest, sizeof d->rest, "%s", p2 + 6);
+			d->kind = D_BYTE;
+			return 1;
+		}
 		d->kind = D_LABEL;
 		return 1;
 	}
@@ -493,6 +510,8 @@ static void measure_statics(void)
 	for (i = 0; i < nlines; i++) {
 		if (!parse_data(lines[i], &d))
 			continue;
+		if ((d.kind == D_SKIP || d.kind == D_BYTE) && d.name[0])
+			cur = stat_get(d.name);
 		switch (d.kind) {
 		case D_LABEL:
 			cur = stat_get(d.name);
@@ -521,6 +540,9 @@ static void measure_statics(void)
 		case D_FLTX:
 			if (cur >= 0) sobj[cur].off += d.ftype == T_FLOAT ? 4 : 8;
 			break;
+		case D_SKIP:
+			if (cur >= 0) sobj[cur].off += d.val;
+			break;
 		}
 		if (cur >= 0 && sobj[cur].off > sobj[cur].size)
 			sobj[cur].size = sobj[cur].off;
@@ -547,6 +569,8 @@ static void emit_statics(void)
 			cur = stat_find(d.name);
 			continue;
 		}
+		if ((d.kind == D_SKIP || d.kind == D_BYTE) && d.name[0])
+			cur = stat_find(d.name);
 		if (d.kind == D_COMM || cur < 0)
 			continue;
 		{
@@ -567,10 +591,16 @@ static void emit_statics(void)
 			case D_BYTE: {
 				const char *q = d.rest;
 				long long n = 0, v;
-				printf("HEAP[%lld:%lld] = bytes([", a, a);
-				while ((v = next_oct(&q)) >= 0) {
-					printf("%s%lld", n ? ", " : "", v);
-					n++;
+				while (next_oct(&q) >= 0)
+					n++;            /* длина среза известна заранее */
+				q = d.rest;
+				printf("HEAP[%lld:%lld] = bytes([", a, a + n);
+				{
+					long long k = 0;
+					while ((v = next_oct(&q)) >= 0) {
+						printf("%s%lld", k ? ", " : "", v);
+						k++;
+					}
 				}
 				printf("])\n");
 				sobj[cur].off += n;
@@ -1069,10 +1099,13 @@ static void emit_runtime(void)
 	printf("def _reserve(n):\n"
 	       "    if n > len(HEAP):\n"
 	       "        HEAP.extend(bytearray(n - len(HEAP)))\n");
+	printf("_asz = {}                  # размеры блоков: нужны realloc\n");
 	printf("def _alloc(n):               # bump-аллокатор: free не нужен, память держит GC\n"
 	       "    global HP\n"
 	       "    p = HP\n"
-	       "    HP += (n + 7) & ~7\n"
+	       "    sz = (n + 7) & ~7\n"
+	       "    HP += sz\n"
+	       "    _asz[p] = sz\n"
 	       "    _reserve(HP)\n"
 	       "    return p\n");
 	printf("def W(x, b):                 # приведение к знаковому типу шириной b\n"
@@ -1177,6 +1210,8 @@ static void emit_runtime(void)
 	       "            continue\n"
 	       "        while i < len(s) and s[i] in '-+ 0#0123456789.':\n"
 	       "            i += 1\n"
+	       "        while i < len(s) and s[i] in 'lhLzjt':\n"
+	       "            i += 1\n"
 	       "        spec = s[i] if i < len(s) else ''\n"
 	       "        i += 1\n"
 	       "        v = a[ai] if ai < len(a) else 0\n"
@@ -1203,6 +1238,246 @@ static void emit_runtime(void)
 	       "        _sys.stderr.flush()\n"
 	       "    else:\n"
 	       "        _sys.stdout.buffer.write(s.encode('latin1'))\n");
+	printf("def _realloc(p, n):\n"
+	       "    if p == 0:\n"
+	       "        return _alloc(n)\n"
+	       "    old = _asz.get(p, 0)\n"
+	       "    q = _alloc(n)\n"
+	       "    k = old if old < n else n\n"
+	       "    HEAP[q:q+k] = HEAP[p:p+k]\n"
+	       "    return q\n"
+	       "def _strlen(p):\n"
+	       "    e = p\n"
+	       "    while HEAP[e]:\n"
+	       "        e += 1\n"
+	       "    return e - p\n"
+	       "def _strcmp(a, b):\n"
+	       "    i = 0\n"
+	       "    while HEAP[a+i] == HEAP[b+i] and HEAP[a+i]:\n"
+	       "        i += 1\n"
+	       "    return HEAP[a+i] - HEAP[b+i]\n"
+	       "def _strncmp(a, b, n):\n"
+	       "    i = 0\n"
+	       "    while i < n:\n"
+	       "        x, y = HEAP[a+i], HEAP[b+i]\n"
+	       "        if x != y or x == 0:\n"
+	       "            return x - y\n"
+	       "        i += 1\n"
+	       "    return 0\n"
+	       "def _strchr(p, c):\n"
+	       "    c &= 0xff\n"
+	       "    while HEAP[p]:\n"
+	       "        if HEAP[p] == c:\n"
+	       "            return p\n"
+	       "        p += 1\n"
+	       "    return 0 if c else p\n"
+	       "def _strcspn(p, setp):\n"
+	       "    i = 0\n"
+	       "    while HEAP[p+i]:\n"
+	       "        j = 0\n"
+	       "        while HEAP[setp+j]:\n"
+	       "            if HEAP[p+i] == HEAP[setp+j]:\n"
+	       "                return i\n"
+	       "            j += 1\n"
+	       "        i += 1\n"
+	       "    return i\n"
+	       "def _strdup(s):\n"
+	       "    n = _strlen(s) + 1\n"
+	       "    p = _alloc(n)\n"
+	       "    HEAP[p:p+n] = HEAP[s:s+n]\n"
+	       "    return p\n"
+	       "def _strtol(p, endp, base):\n"
+	       "    q = p\n"
+	       "    while HEAP[q] in (32, 9, 10, 13):\n"
+	       "        q += 1\n"
+	       "    neg = 0\n"
+	       "    if HEAP[q] == 45:\n"
+	       "        neg = 1\n"
+	       "        q += 1\n"
+	       "    elif HEAP[q] == 43:\n"
+	       "        q += 1\n"
+	       "    if HEAP[q] == 48 and HEAP[q+1] in (120, 88) and (base == 0 or base == 16):\n"
+	       "        base = 16\n"
+	       "        q += 2\n"
+	       "    if base == 0:\n"
+	       "        if HEAP[q] == 48:\n"
+	       "            base = 8\n"
+	       "            q += 1\n"
+	       "        else:\n"
+	       "            base = 10\n"
+	       "    v = 0\n"
+	       "    while True:\n"
+	       "        c = HEAP[q]\n"
+	       "        d = c - 48 if 48 <= c <= 57 else (c | 32) - 87 if 97 <= (c | 32) <= 122 else 99\n"
+	       "        if d >= base:\n"
+	       "            break\n"
+	       "        v = v * base + d\n"
+	       "        q += 1\n"
+	       "    if endp:\n"
+	       "        _st8(HEAP, endp, q)\n"
+	       "    return -v if neg else v\n"
+	       "_strtoll = _strtol\n"
+	       "def _isalpha(c): return 97 <= (c | 32) <= 122\n"
+	       "def _isdigit(c): return 48 <= c <= 57\n"
+	       "def _snprintf(buf, n, fmt, *a):\n"
+	       "    s = _fmt(fmt, a).encode('latin1')\n"
+	       "    k = n - 1 if n > 0 else 0\n"
+	       "    b = s[:k] + b'\\0'\n"
+	       "    HEAP[buf:buf+len(b)] = b\n"
+	       "    return len(s)\n"
+	       "def _sprintf(buf, fmt, *a):\n"
+	       "    return _snprintf(buf, 1 << 30, fmt, *a)\n"
+	       "def _sscanf(s, fmt, *a):\n"
+	       "    text = _cstr(s)\n"
+	       "    f = _cstr(fmt)\n"
+	       "    ti = ai = got = i = 0\n"
+	       "    while i < len(f):\n"
+	       "        c = f[i]\n"
+	       "        if c.isspace():\n"
+	       "            while ti < len(text) and text[ti].isspace():\n"
+	       "                ti += 1\n"
+	       "            i += 1\n"
+	       "            continue\n"
+	       "        if c != '%%':\n"
+	       "            if ti < len(text) and text[ti] == c:\n"
+	       "                ti += 1\n"
+	       "            i += 1\n"
+	       "            continue\n"
+	       "        i += 1\n"
+	       "        if i < len(f) and f[i] == '%%':\n"
+	       "            ti += 1\n"
+	       "            i += 1\n"
+	       "            continue\n"
+	       "        width = 0\n"
+	       "        while i < len(f) and f[i].isdigit():\n"
+	       "            width = width * 10 + int(f[i])\n"
+	       "            i += 1\n"
+	       "        nl = 0\n"
+	       "        while i < len(f) and f[i] in 'hzjtL':\n"
+	       "            i += 1\n"
+	       "        while i < len(f) and f[i] == 'l':\n"
+	       "            nl += 1\n"
+	       "            i += 1\n"
+	       "        spec = f[i] if i < len(f) else ''\n"
+	       "        i += 1\n"
+	       "        while ti < len(text) and text[ti].isspace():\n"
+	       "            ti += 1\n"
+	       "        if spec in 'dixou':\n"
+	       "            j = ti\n"
+	       "            if j < len(text) and text[j] in '+-':\n"
+	       "                j += 1\n"
+	       "            while j < len(text) and (text[j].isdigit() or\n"
+	       "                                    (spec == 'x' and text[j].lower() in 'abcdef')):\n"
+	       "                j += 1\n"
+	       "            if j == ti:\n"
+	       "                break\n"
+	       "            v = int(text[ti:j], {'d': 10, 'i': 10, 'u': 10, 'o': 8, 'x': 16}[spec])\n"
+	       "            if nl >= 2:             # %lld -- 16 байт в нашей модели\n"
+	       "                _st16(a[ai], v)\n"
+	       "            elif nl == 1:           # %ld -- long 8 байт\n"
+	       "                _st8(HEAP, a[ai], v & 0xffffffffffffffff)\n"
+	       "            else:\n"
+	       "                _st4(HEAP, a[ai], v & 0xffffffff)\n"
+	       "            ai += 1\n"
+	       "            got += 1\n"
+	       "            ti = j\n"
+	       "        elif spec == 's':\n"
+	       "            j = ti\n"
+	       "            lim = width or len(text)\n"
+	       "            while j < len(text) and not text[j].isspace() and j - ti < lim:\n"
+	       "                j += 1\n"
+	       "            b = text[ti:j].encode('latin1') + b'\\0'\n"
+	       "            d = a[ai]\n"
+	       "            HEAP[d:d+len(b)] = b\n"
+	       "            ai += 1\n"
+	       "            got += 1\n"
+	       "            ti = j\n"
+	       "        elif spec == 'c':\n"
+	       "            if ti < len(text):\n"
+	       "                HEAP[a[ai]] = ord(text[ti])\n"
+	       "                ai += 1\n"
+	       "                got += 1\n"
+	       "                ti += 1\n"
+	       "        elif spec == '[':\n"
+	       "            neg = i < len(f) and f[i] == '^'\n"
+	       "            if neg:\n"
+	       "                i += 1\n"
+	       "            st = i\n"
+	       "            while i < len(f) and f[i] != ']':\n"
+	       "                i += 1\n"
+	       "            chars = f[st:i]\n"
+	       "            i += 1\n"
+	       "            j = ti\n"
+	       "            while j < len(text) and ((text[j] in chars) != neg):\n"
+	       "                j += 1\n"
+	       "            b = text[ti:j].encode('latin1') + b'\\0'\n"
+	       "            d = a[ai]\n"
+	       "            HEAP[d:d+len(b)] = b\n"
+	       "            ai += 1\n"
+	       "            got += 1\n"
+	       "            ti = j\n"
+	       "        else:\n"
+	       "            break\n"
+	       "    return got\n"
+	       "_files = [_sys.stdin, _sys.stdout, _sys.stderr]\n"
+	       "def _fopen(name, mode):\n"
+	       "    m = _cstr(mode).replace('b', '')\n"
+	       "    try:\n"
+	       "        x = open(_cstr(name), m)\n"
+	       "    except OSError:\n"
+	       "        return 0\n"
+	       "    _files.append(x)\n"
+	       "    return len(_files) - 1\n"
+	       "def _fclose(f):\n"
+	       "    if f >= 3 and _files[f]:\n"
+	       "        _files[f].close()\n"
+	       "        _files[f] = None\n"
+	       "    return 0\n"
+	       "def _fgets(buf, n, f):\n"
+	       "    x = _files[f]\n"
+	       "    line = x.readline()\n"
+	       "    if not line:\n"
+	       "        return 0\n"
+	       "    if isinstance(line, str):\n"
+	       "        line = line.encode('latin1', 'replace')\n"
+	       "    line = line[:n-1] + b'\\0'\n"
+	       "    HEAP[buf:buf+len(line)] = line\n"
+	       "    return buf\n"
+	       "def _fputc(c, f):\n"
+	       "    c &= 0xff\n"
+	       "    if f == 2:\n"
+	       "        _sys.stderr.write(chr(c))\n"
+	       "    elif f == 1:\n"
+	       "        _sys.stdout.buffer.write(bytes([c]))\n"
+	       "    else:\n"
+	       "        _files[f].write(chr(c))\n"
+	       "    return c\n"
+	       "def _fputs(p, f):\n"
+	       "    s = _cstr(p)\n"
+	       "    if f == 2:\n"
+	       "        _sys.stderr.write(s)\n"
+	       "    elif f == 1:\n"
+	       "        _sys.stdout.buffer.write(s.encode('latin1'))\n"
+	       "    else:\n"
+	       "        _files[f].write(s)\n"
+	       "    return 0\n"
+	       "def _fwrite(ptr, sz, k, f):\n"
+	       "    b = bytes(HEAP[ptr:ptr+sz*k])\n"
+	       "    if f == 2:\n"
+	       "        _sys.stderr.write(b.decode('latin1'))\n"
+	       "    elif f == 1:\n"
+	       "        _sys.stdout.buffer.write(b)\n"
+	       "    else:\n"
+	       "        _files[f].write(b)\n"
+	       "    return k\n"
+	       "def _fflush(f):\n"
+	       "    if f == 1:\n"
+	       "        _sys.stdout.buffer.flush()\n"
+	       "    elif f == 2:\n"
+	       "        _sys.stderr.flush()\n"
+	       "    elif f >= 3 and _files[f]:\n"
+	       "        _files[f].flush()\n"
+	       "    return 0\n");
 	printf("def _mkargv(lst):           # argv в HEAP: массив char*, NULL в конце\n"
 	       "    ptrs = []\n"
 	       "    for s in reversed(lst):\n"

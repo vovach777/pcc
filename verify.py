@@ -128,6 +128,13 @@ MODEL_CASES = [
     ("lazy-neg-uns", "unsigned a=0;a=a-1;return a>>31;",
      int(U(-1, N_UNS) >> 31)),
     ("ll-ptr", "long long v=1;long long *p=&v;*p=*p<<100;return *p>0;", 1),
+    # libc-подмножество цели python
+    ("libc-string", 'char *s="hello";char *d=strdup(s);d[0]=72;return strlen(d)*10+strcmp(s,d);', 82),
+    ("libc-strtol", 'return strtol("ff",0,16);', 255),
+    ("libc-strchr", 'char *strchr(char *s,int c);char *s="abc";return strchr(s,98)-s;', 1),
+    ("libc-snprintf", 'char b[32];snprintf(b,32,"%d-%s",7,"ok");return b[0];', ord('7')),
+    ("libc-sscanf", 'int a;int b;sscanf("12 34","%d %d",&a,&b);return a+b;', 46),
+    ("libc-realloc", 'int *p=malloc(4);p[0]=41;p=realloc(p,8);return p[0]+1;', 42),
     ("sizeof", "return sizeof(char)*1000000+sizeof(short)*10000+sizeof(int)*100+sizeof(long long)*1+sizeof(unsigned)*100000000;",
      1 * 1000000 + 2 * 10000 + 4 * 100 + 16 + 4 * 100000000),
 ]

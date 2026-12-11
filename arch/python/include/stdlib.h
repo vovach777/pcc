@@ -3,6 +3,7 @@
 #define NULL 0
 void *malloc(unsigned long n);
 void *calloc(unsigned long n, unsigned long sz);
+void *realloc(void *p, unsigned long n);
 void free(void *p);
 void exit(int n);
 int atoi(char *s);
