@@ -982,6 +982,48 @@ static void emit_expr(Node *n, int ty)
 		printf(", %d)", bits);
 		return;
 	}
+	case 49: {                              /* ASSIGN внутри выражения */
+		if (n->l && (n->l->op == 23 || n->l->op == 2)) {
+			int ty2 = n->l->ty;
+			int base = tybase(ty2);
+			int sz, sgn;
+			if (is_pointer(ty2)) { sz = 8; sgn = 0; }
+			else if (base == T_FLOAT) { sz = -4; sgn = 0; }
+			else if (base == T_DOUBLE || base == T_LDOUBLE) { sz = -8; sgn = 0; }
+			else { sz = objbytes(ty2); sgn = is_unsigned(ty2) ? 0 : 1; }
+			printf("_asg(");
+			if (n->l->op == 2) {
+				long long a = static_addr(n->l->name);
+				if (a < 0) {
+					fprintf(stderr, "cc2.python: unknown static object '%s'\n",
+					    n->l->name);
+					exit(1);
+				}
+				printf("%lld", a + (long long)n->l->val);
+			} else if (slotoff(n->l, &off))
+				printf("fb-%lld", off);
+			else
+				emit_expr(n->l->l, n->l->l ? n->l->l->ty : ty2);
+			printf(", ");
+			emit_expr(n->r, n->ty);
+			printf(", %d, %d)", sz, sgn);
+			return;
+		}
+		if (n->l && n->l->op == 8) {
+			printf("(t%d := ", (int)n->l->rval);
+			emit_expr(n->r, n->ty);
+			putchar(')');
+			return;
+		}
+		if (n->l && n->l->op == 6) {
+			printf("(a%d := ", (int)n->l->val);
+			emit_expr(n->r, n->ty);
+			putchar(')');
+			return;
+		}
+		emit_expr(n->r, n->ty);
+		return;
+	}
 	case 38: case 52:
 		emit_expr(n->l, ty); return;
 	}
@@ -1163,10 +1205,31 @@ static void emit_runtime(void)
 	       "    v = float(m) * 2.0 ** (e - n)\n"
 	       "    return -v if w0 & 0x8000 else v\n");
 	/* --- подмножество libc --- */
+	printf("def _asg(a, v, sz, sgn):    # присваивание внутри выражения\n"
+	       "    if sz == 16:\n"
+	       "        _st16(a, v)\n"
+	       "        return _ld16(a) if sgn else _ldu16(a)\n"
+	       "    if sz == -4:\n"
+	       "        _stf(HEAP, a, v)\n"
+	       "        return _ldf(HEAP, a)[0]\n"
+	       "    if sz == -8:\n"
+	       "        _std(HEAP, a, v)\n"
+	       "        return _ldd(HEAP, a)[0]\n"
+	       "    if sz == 1:\n"
+	       "        _st1(HEAP, a, v & 0xff)\n"
+	       "        return (_lds1 if sgn else _ld1)(HEAP, a)[0]\n"
+	       "    if sz == 2:\n"
+	       "        _st2(HEAP, a, v & 0xffff)\n"
+	       "        return (_lds2 if sgn else _ld2)(HEAP, a)[0]\n"
+	       "    if sz == 4:\n"
+	       "        _st4(HEAP, a, v & 0xffffffff)\n"
+	       "        return (_lds4 if sgn else _ld4)(HEAP, a)[0]\n"
+	       "    _st8(HEAP, a, v & 0xffffffffffffffff)\n"
+	       "    return (_lds8 if sgn else _ld8)(HEAP, a)[0]\n");
 	printf("def _cstr(p):               # C-строка в HEAP -> str\n"
-	       "    e = p\n"
-	       "    while HEAP[e] != 0:\n"
-	       "        e += 1\n"
+	       "    e = HEAP.find(0, p)\n"
+	       "    if e < 0:\n"
+	       "        e = len(HEAP)\n"
 	       "    return HEAP[p:e].decode('latin1')\n");
 	printf("_malloc = _alloc\n");
 	printf("def _calloc(n, sz):\n"
@@ -1247,10 +1310,8 @@ static void emit_runtime(void)
 	       "    HEAP[q:q+k] = HEAP[p:p+k]\n"
 	       "    return q\n"
 	       "def _strlen(p):\n"
-	       "    e = p\n"
-	       "    while HEAP[e]:\n"
-	       "        e += 1\n"
-	       "    return e - p\n"
+	       "    e = HEAP.find(0, p)\n"
+	       "    return (e if e >= 0 else len(HEAP)) - p\n"
 	       "def _strcmp(a, b):\n"
 	       "    i = 0\n"
 	       "    while HEAP[a+i] == HEAP[b+i] and HEAP[a+i]:\n"
@@ -1341,13 +1402,20 @@ static void emit_runtime(void)
 	       "        if c != '%%':\n"
 	       "            if ti < len(text) and text[ti] == c:\n"
 	       "                ti += 1\n"
-	       "            i += 1\n"
-	       "            continue\n"
+	       "                i += 1\n"
+	       "                continue\n"
+	       "            break\n"
 	       "        i += 1\n"
 	       "        if i < len(f) and f[i] == '%%':\n"
-	       "            ti += 1\n"
+	       "            if ti < len(text) and text[ti] == '%%':\n"
+	       "                ti += 1\n"
+	       "                i += 1\n"
+	       "                continue\n"
+	       "            break\n"
+	       "        suppress = False\n"
+	       "        if i < len(f) and f[i] == '*':\n"
+	       "            suppress = True\n"
 	       "            i += 1\n"
-	       "            continue\n"
 	       "        width = 0\n"
 	       "        while i < len(f) and f[i].isdigit():\n"
 	       "            width = width * 10 + int(f[i])\n"
@@ -1360,44 +1428,52 @@ static void emit_runtime(void)
 	       "            i += 1\n"
 	       "        spec = f[i] if i < len(f) else ''\n"
 	       "        i += 1\n"
-	       "        while ti < len(text) and text[ti].isspace():\n"
-	       "            ti += 1\n"
+	       "        if spec not in 'c[':\n"
+	       "            while ti < len(text) and text[ti].isspace():\n"
+	       "                ti += 1\n"
 	       "        if spec in 'dixou':\n"
 	       "            j = ti\n"
-	       "            if j < len(text) and text[j] in '+-':\n"
+	       "            lim = width or len(text)\n"
+	       "            if j < len(text) and j - ti < lim and text[j] in '+-':\n"
 	       "                j += 1\n"
-	       "            while j < len(text) and (text[j].isdigit() or\n"
+	       "            while j < len(text) and j - ti < lim and (text[j].isdigit() or\n"
 	       "                                    (spec == 'x' and text[j].lower() in 'abcdef')):\n"
 	       "                j += 1\n"
-	       "            if j == ti:\n"
+	       "            if j == ti or (j == ti + 1 and text[ti] in '+-'):\n"
 	       "                break\n"
-	       "            v = int(text[ti:j], {'d': 10, 'i': 10, 'u': 10, 'o': 8, 'x': 16}[spec])\n"
-	       "            if nl >= 2:             # %lld -- 16 байт в нашей модели\n"
-	       "                _st16(a[ai], v)\n"
-	       "            elif nl == 1:           # %ld -- long 8 байт\n"
-	       "                _st8(HEAP, a[ai], v & 0xffffffffffffffff)\n"
-	       "            else:\n"
-	       "                _st4(HEAP, a[ai], v & 0xffffffff)\n"
-	       "            ai += 1\n"
-	       "            got += 1\n"
+	       "            if not suppress:\n"
+	       "                v = int(text[ti:j], {'d': 10, 'i': 10, 'u': 10, 'o': 8, 'x': 16}[spec])\n"
+	       "                if nl >= 2:             # %%lld -- 16 байт в нашей модели\n"
+	       "                    _st16(a[ai], v)\n"
+	       "                elif nl == 1:           # %%ld -- long 8 байт\n"
+	       "                    _st8(HEAP, a[ai], v & 0xffffffffffffffff)\n"
+	       "                else:\n"
+	       "                    _st4(HEAP, a[ai], v & 0xffffffff)\n"
+	       "                ai += 1\n"
+	       "                got += 1\n"
 	       "            ti = j\n"
 	       "        elif spec == 's':\n"
 	       "            j = ti\n"
 	       "            lim = width or len(text)\n"
 	       "            while j < len(text) and not text[j].isspace() and j - ti < lim:\n"
 	       "                j += 1\n"
-	       "            b = text[ti:j].encode('latin1') + b'\\0'\n"
-	       "            d = a[ai]\n"
-	       "            HEAP[d:d+len(b)] = b\n"
-	       "            ai += 1\n"
-	       "            got += 1\n"
+	       "            if j == ti:\n"
+	       "                break\n"
+	       "            if not suppress:\n"
+	       "                b = text[ti:j].encode('latin1') + b'\\0'\n"
+	       "                d = a[ai]\n"
+	       "                HEAP[d:d+len(b)] = b\n"
+	       "                ai += 1\n"
+	       "                got += 1\n"
 	       "            ti = j\n"
 	       "        elif spec == 'c':\n"
-	       "            if ti < len(text):\n"
+	       "            if ti >= len(text):\n"
+	       "                break\n"
+	       "            if not suppress:\n"
 	       "                HEAP[a[ai]] = ord(text[ti])\n"
 	       "                ai += 1\n"
 	       "                got += 1\n"
-	       "                ti += 1\n"
+	       "            ti += 1\n"
 	       "        elif spec == '[':\n"
 	       "            neg = i < len(f) and f[i] == '^'\n"
 	       "            if neg:\n"
@@ -1408,13 +1484,17 @@ static void emit_runtime(void)
 	       "            chars = f[st:i]\n"
 	       "            i += 1\n"
 	       "            j = ti\n"
-	       "            while j < len(text) and ((text[j] in chars) != neg):\n"
+	       "            lim = width or len(text)\n"
+	       "            while j < len(text) and j - ti < lim and ((text[j] in chars) != neg):\n"
 	       "                j += 1\n"
-	       "            b = text[ti:j].encode('latin1') + b'\\0'\n"
-	       "            d = a[ai]\n"
-	       "            HEAP[d:d+len(b)] = b\n"
-	       "            ai += 1\n"
-	       "            got += 1\n"
+	       "            if j == ti:\n"
+	       "                break\n"
+	       "            if not suppress:\n"
+	       "                b = text[ti:j].encode('latin1') + b'\\0'\n"
+	       "                d = a[ai]\n"
+	       "                HEAP[d:d+len(b)] = b\n"
+	       "                ai += 1\n"
+	       "                got += 1\n"
 	       "            ti = j\n"
 	       "        else:\n"
 	       "            break\n"

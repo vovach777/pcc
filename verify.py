@@ -137,6 +137,8 @@ MODEL_CASES = [
     ("libc-realloc", 'int *p=malloc(4);p[0]=41;p=realloc(p,8);return p[0]+1;', 42),
     ("sizeof", "return sizeof(char)*1000000+sizeof(short)*10000+sizeof(int)*100+sizeof(long long)*1+sizeof(unsigned)*100000000;",
      1 * 1000000 + 2 * 10000 + 4 * 100 + 16 + 4 * 100000000),
+    ("assign-in-cond", 'long long v; int i=3, s=0; while((v = i - 1) >= 0){s += (int)v; i -= 1;} return s;', 3),
+    ("libc-sscanf-star", 'char nm[32]; int r=sscanf("1 2 3 4 5 foo","%*d %*d %*d %*d %*d %31s",nm); return r*100 + nm[0];', 202),
 ]
 
 
