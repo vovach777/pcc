@@ -139,8 +139,12 @@ clocal(NODE *p)
 			if (p->n_type != FLOAT && p->n_type != DOUBLE &&
 			    l->n_type != FLOAT && l->n_type != DOUBLE &&
 			    l->n_type != LDOUBLE && p->n_type != LDOUBLE) {
+				/* TEMP -- переменная Python: смена знаковости
+				 * без SCONV не переинтерпретирует биты (в отличие
+				 * от загрузки из памяти), поэтому SCONV остаётся */
 				if (l->n_op == NAME || l->n_op == UMUL ||
-				    l->n_op == TEMP) {
+				    (l->n_op == TEMP && ISUNSIGNED(p->n_type) ==
+				    ISUNSIGNED(l->n_type))) {
 					l->n_type = p->n_type;
 					p1nfree(p);
 					return l;

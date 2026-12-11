@@ -49,6 +49,24 @@ static int nitems;
 /* параметры текущей функции: смещения от fb (положительные), ширины, типы */
 static int poff[64], pw[64], pty[64], np;
 
+/* TEMP, у которого берут адрес (ADDROF, op 58; появляется с cc0 -xtemps):
+ * живёт не в переменной Python, а в слоте кадра ниже локалов, по адресу fb-off.
+ * Остальные TEMP -- обычные локальные переменные Python (tN). */
+#define MAXMT 256
+static long long mtnum[MAXMT];
+static int mtoff[MAXMT], mtty[MAXMT], nmt;
+
+static int memtemp(Node *n)
+{
+	int i;
+	if (!n || n->op != 8)
+		return -1;
+	for (i = 0; i < nmt; i++)
+		if (mtnum[i] == n->rval)
+			return i;
+	return -1;
+}
+
 static int is_leaf(int op)
 {
 	switch (op) {
@@ -222,6 +240,7 @@ static int deref_ty(int ty)
 }
 
 static void emit_expr(Node *n, int ty);
+static int inrange(Node *r, int ty);
 static int objbytes(int ty);
 
 /* --- статические данные: объекты в низу HEAP ---
@@ -673,6 +692,90 @@ static void addparam(int off, int w, int ty)
 	np++;
 }
 
+/* найти TEMP под ADDROF; slot -- первое смещение ниже области локалов */
+static void scanmemtemps(Node *n, int base)
+{
+	int i;
+	if (!n)
+		return;
+	if (n->op == 58 && n->l && n->l->op == 8) {
+		for (i = 0; i < nmt; i++)
+			if (mtnum[i] == n->l->rval)
+				break;
+		if (i == nmt && nmt < MAXMT) {
+			mtnum[nmt] = n->l->rval;
+			mtty[nmt] = n->l->ty;
+			mtoff[nmt] = base + 16 * (nmt + 1);
+			nmt++;
+		}
+	}
+	scanmemtemps(n->l, base);
+	scanmemtemps(n->r, base);
+}
+
+/* параметр "в переменной": к слоту fb+off обращаются только чтением
+ * своего же типа. Иначе (запись, адрес, другой тип) -- живёт в HEAP. */
+static int pbad[64];
+
+static int pidx(int off)
+{
+	int i;
+	for (i = 0; i < np; i++)
+		if (poff[i] == off)
+			return i;
+	return -1;
+}
+
+static int ppromoted(int off)
+{
+	int i = pidx(off);
+	return i >= 0 && !pbad[i];
+}
+
+static void pmarkbad(int off)
+{
+	int i = pidx(off);
+	if (i >= 0)
+		pbad[i] = 1;
+}
+
+static void pscan(Node *n)
+{
+	int off, i;
+	if (!n)
+		return;
+	if (n->op == 49 && n->l && n->l->op == 23 && is_slotplus(n->l->l, &off)) {
+		pmarkbad(off);
+		pscan(n->r);
+		return;
+	}
+	if (n->op == 23 && is_slotplus(n->l, &off)) {
+		i = pidx(off);
+		if (i >= 0 && n->ty != pty[i])
+			pbad[i] = 1;
+		return;
+	}
+	if (is_slotplus(n, &off)) {
+		pmarkbad(off);
+		return;
+	}
+	pscan(n->l);
+	pscan(n->r);
+}
+
+/* есть ли обращения к кадру (REG r5) */
+static int uses_fb(Node *n)
+{
+	int po;
+	if (!n)
+		return 0;
+	if (n->op == 23 && is_slotplus(n->l, &po) && ppromoted(po))
+		return 0;       /* параметр в переменной: кадр не нужен */
+	if (is_framereg(n))
+		return 1;
+	return uses_fb(n->l) || uses_fb(n->r);
+}
+
 static void scanparams(Node *n)
 {
 	int off;
@@ -701,10 +804,14 @@ static int objbytes(int ty)
 /* маска ширины b как Python-литерал */
 static void emit_mask(int b)
 {
-	if (b < 64)
+	int i;
+	if (b < 64) {
 		printf("0x%llx", (1ULL << b) - 1);
-	else
-		printf("0xffffffffffffffff");
+		return;
+	}
+	printf("0x");
+	for (i = 0; i < b / 4; i++)
+		putchar('f');
 }
 
 /* префикс чтения объекта типа ty из HEAP по адресу.
@@ -755,7 +862,9 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 			exit(1);
 		}
 		printf("%lld", a + (long long)lhs->val);
-	} else if (slotoff(lhs, &off))
+	} else if (lhs->op == 8)
+		printf("fb-%d", mtoff[memtemp(lhs)]);
+	else if (slotoff(lhs, &off))
 		printf("fb-%lld", off);
 	else
 		emit_expr(lhs->l, lhs->l ? lhs->l->ty : ty);
@@ -818,19 +927,90 @@ static void emit_param_store(int off, int ty)
 {
 	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
 	if (is_pointer(ty))
-		printf("_st8(HEAP, fb+%d, (_m[%d]) & 0xffffffffffffffff)",
+		printf("_st8(HEAP, fb+%d, p%d & 0xffffffffffffffff)",
 		    off, off);
 	else if (base == T_FLOAT)
-		printf("_stf(HEAP, fb+%d, _m[%d])", off, off);
+		printf("_stf(HEAP, fb+%d, p%d)", off, off);
 	else if (base == T_DOUBLE || base == T_LDOUBLE)
-		printf("_std(HEAP, fb+%d, _m[%d])", off, off);
+		printf("_std(HEAP, fb+%d, p%d)", off, off);
 	else if (n == 16)
-		printf("_st16(fb+%d, _m[%d])", off, off);
+		printf("_st16(fb+%d, p%d)", off, off);
 	else {
-		printf("_st%d(HEAP, fb+%d, (_m[%d]) & ", n, off, off);
+		printf("_st%d(HEAP, fb+%d, p%d & ", n, off, off);
 		emit_mask(b);
 		printf(")");
 	}
+}
+
+
+/* значение rhs уже лежит в диапазоне типа ty (заворот не нужен) */
+static int inrange(Node *r, int ty)
+{
+	int po;
+	if (!r)
+		return 0;
+	if (is_compare(r->op))
+		return 1;
+	switch (r->op) {
+	case 4:
+		if (r->name[0])
+			return 0;
+		if (is_unsigned(ty))
+			return r->val >= 0 && (tybits(ty) >= 64 ||
+			    r->val < (1LL << tybits(ty)));
+		return tybits(ty) >= 64 || (r->val >= -(1LL << (tybits(ty) - 1)) &&
+		    r->val < (1LL << (tybits(ty) - 1)));
+	case 41: case 42:       /* своя функция: возврат завёрнут */
+		return r->ty == ty && r->l && r->l->op == 4 &&
+		    is_defined_fn(r->l->name);
+	case 8:         /* TEMP того же типа: завёрнут при своём присваивании */
+		return r->ty == ty;
+	case 23:        /* загрузка из памяти; параметр в переменной -- нет */
+		if (r->ty != ty)
+			return 0;
+		return !(is_slotplus(r->l, &po) && ppromoted(po));
+	case 37: {      /* SCONV: W()/U(), кроме тождества signed -> шире */
+		int sb = r->l ? tybase(r->l->ty) : T_INT;
+		if (r->ty != ty)
+			return 0;
+		if (is_unsigned(ty))
+			return 1;
+		if (!is_unsigned(sb) && tybits(sb) && tybits(sb) < tybits(ty))
+			return inrange(r->l, r->l->ty);
+		return 1;
+	}
+	}
+	return 0;
+}
+
+/* присваивание переменной (TEMP): заворот по типу -- как при записи
+ * в память в старой модели ("заворот при записи") */
+static void emit_wrapped(Node *rhs, int ty)
+{
+	int b = tybits(ty);
+	if (is_pointer(ty) || is_float(ty) || b == 0 || inrange(rhs, ty)) {
+		emit_expr(rhs, ty);
+		return;
+	}
+	if (is_unsigned(ty)) {
+		putchar('(');
+		emit_expr(rhs, ty);
+		printf(") & ");
+		emit_mask(b);
+		return;
+	}
+	/* знаковый: ((x + 2^(b-1)) & (2^b - 1)) - 2^(b-1), без вызова W() */
+	printf("((");
+	emit_expr(rhs, ty);
+	if (b < 64)
+		printf(") + 0x%llx & ", 1ULL << (b - 1));
+	else
+		printf(") + (1 << %d) & ", b - 1);
+	emit_mask(b);
+	if (b < 64)
+		printf(") - 0x%llx", 1ULL << (b - 1));
+	else
+		printf(") - (1 << %d)", b - 1);
 }
 
 static void emit_expr(Node *n, int ty)
@@ -856,16 +1036,11 @@ static void emit_expr(Node *n, int ty)
 				emit_expr(args[i], args[i]->ty);
 			}
 		} else {
-			/* своя функция: аргумент -- пара (смещение, значение) */
-			int off = ARGINIT / SZCHAR;
+			/* своя функция: позиционные аргументы (раскладку
+			 * параметров сверяет сама функция, см. main) */
 			for (i = 0; i < narg; i++) {
-				int al = talign_b(args[i]->ty);
-				off = (off + al - 1) & ~(al - 1);
 				if (i) printf(", ");
-				printf("(%d, ", off);
 				emit_expr(args[i], args[i]->ty);
-				printf(")");
-				off += argadvance(args[i]->ty);
 			}
 		}
 		putchar(')');
@@ -884,9 +1059,16 @@ static void emit_expr(Node *n, int ty)
 			printf("%lld", a + (long long)n->val);
 			return;
 		}
-		if (is_unsigned(n->ty))
-			printf("U(%lld, %d)", n->val, tybits(n->ty));
-		else
+		if (is_unsigned(n->ty)) {
+			int b = tybits(n->ty);
+			unsigned long long v = (unsigned long long)n->val;
+			if (b > 0 && b < 64)
+				v &= (1ULL << b) - 1;
+			if (b > 64)     /* 128 бит: отрицательное -- через U() */
+				printf("U(%lld, %d)", n->val, b);
+			else
+				printf("%llu", v);
+		} else
 			printf("%lld", n->val);
 		return;
 	case 5:                 /* FCON без исходного текста не доживает до сюда */
@@ -905,9 +1087,28 @@ static void emit_expr(Node *n, int ty)
 		emit_load_post(n->ty, k);
 		return;
 	}
-	case 8:
-		printf("t%d", (int)n->rval);
+	case 8: {
+		int m = memtemp(n), k;
+		if (m < 0) {
+			printf("t%d", (int)n->rval);
+			return;
+		}
+		/* TEMP со взятым адресом: в слоте кадра */
+		k = emit_load_pre(n->ty);
+		printf("fb-%d", mtoff[m]);
+		emit_load_post(n->ty, k);
 		return;
+	}
+	case 58: {                              /* ADDROF */
+		int m = memtemp(n->l);
+		if (m >= 0) {
+			printf("(fb-%d)", mtoff[m]);
+			return;
+		}
+		fprintf(stderr, "cc2.python: address of unsupported object (op %d)\n",
+		    n->l ? n->l->op : -1);
+		exit(1);
+	}
 	case 6:
 		if (n->rval == 5) printf("fb");
 		else printf("a%d", (int)n->rval);
@@ -921,6 +1122,13 @@ static void emit_expr(Node *n, int ty)
 			/* не скаляр (структура и т.п.) -- не поддержано */
 			emit_expr(n->l, ty);
 			return;
+		}
+		{
+			int po;
+			if (is_slotplus(n->l, &po) && ppromoted(po)) {
+				printf("p%d", po);     /* параметр в переменной */
+				return;
+			}
 		}
 		k = emit_load_pre(ty2);
 		if (slotoff(n, &off)) printf("fb-%lld", off);
@@ -967,6 +1175,12 @@ static void emit_expr(Node *n, int ty)
 		bits = tybits(tty);
 		if (bits == 0) { emit_expr(n->l, n->l ? n->l->ty : ty); return; }
 		if (is_unsigned(tb)) {
+			/* беззнаковое уже в диапазоне более узкого беззнакового */
+			if (n->l && is_unsigned(sb) && tybits(sb) &&
+			    tybits(sb) <= bits && inrange(n->l, n->l->ty)) {
+				emit_expr(n->l, n->l->ty);
+				return;
+			}
 			printf("U(");
 			emit_expr(n->l, n->l ? n->l->ty : ty);
 			printf(", %d)", tybits(tty));
@@ -983,7 +1197,8 @@ static void emit_expr(Node *n, int ty)
 		return;
 	}
 	case 49: {                              /* ASSIGN внутри выражения */
-		if (n->l && (n->l->op == 23 || n->l->op == 2)) {
+		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
+		    (n->l->op == 8 && memtemp(n->l) >= 0))) {
 			int ty2 = n->l->ty;
 			int base = tybase(ty2);
 			int sz, sgn;
@@ -1000,7 +1215,9 @@ static void emit_expr(Node *n, int ty)
 					exit(1);
 				}
 				printf("%lld", a + (long long)n->l->val);
-			} else if (slotoff(n->l, &off))
+			} else if (n->l->op == 8)
+				printf("fb-%d", mtoff[memtemp(n->l)]);
+			else if (slotoff(n->l, &off))
 				printf("fb-%lld", off);
 			else
 				emit_expr(n->l->l, n->l->l ? n->l->l->ty : ty2);
@@ -1011,7 +1228,7 @@ static void emit_expr(Node *n, int ty)
 		}
 		if (n->l && n->l->op == 8) {
 			printf("(t%d := ", (int)n->l->rval);
-			emit_expr(n->r, n->ty);
+			emit_wrapped(n->r, n->l->ty);
 			putchar(')');
 			return;
 		}
@@ -1081,15 +1298,26 @@ static void emit_stmt(Node *n)
 	if (!n) return;
 	if (n->op == 49) {  /* ASSIGN */
 		pads(12);
-		if (n->l && (n->l->op == 23 || n->l->op == 2)) {  /* запись в объект */
+		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
+		    (n->l->op == 8 && memtemp(n->l) >= 0))) {  /* запись в объект */
 			emit_mem_store(n->l, n->r, n->ty);
 			putchar('\n');
 			return;
 		}
-		if (n->l && n->l->op == 8)
-			printf("t%d = ", (int)n->l->rval);  /* регистр: без заворота */
-		else if (n->l && n->l->op == 6)
+		if (n->l && n->l->op == 8) {
+			/* переменная: заворот по типу */
+			printf("t%d = ", (int)n->l->rval);
+			emit_wrapped(n->r, n->l->ty);
+			printf("\n");
+			return;
+		} else if (n->l && n->l->op == 6) {
+			/* возврат: приведение к типу функции "как при присваивании"
+			 * (C 6.8.6.4); вызывающий тогда получает значение в диапазоне */
 			printf("a%d = ", (int)n->l->val);
+			emit_wrapped(n->r, n->l->ty);
+			printf("\n");
+			return;
+		}
 		else {
 			emit_expr(n->l, n->ty);
 			printf(" = ");
@@ -1124,6 +1352,9 @@ static void emit_stmt(Node *n)
 		printf("continue\n");
 		return;
 	}
+	/* значение без побочных эффектов -- не выдаём */
+	if (n->op == 4 || n->op == 8 || n->op == 6 || n->op == 2)
+		return;
 	pads(12);
 	emit_expr(n, n->ty);
 	printf("\n");
@@ -1635,51 +1866,80 @@ int main(int argc, char **argv)
 			continue;
 		}
 		if (ln[0] == '%') {
-			int autos, lbl, tmpnum, lblnum, psize = 0, k;
+			int autos, lbl, tmpnum, lblnum, psize = 0, k, frame, hasframe;
 			char nm[256] = "";
 			if (sscanf(ln + 1, "%d %d %d %d %255s",
 			           &autos, &lbl, &tmpnum, &lblnum, nm) >= 2)
 				retlbl = lbl;
-			/* параметры: смещения и ширины -- из обращений в теле */
+			/* параметры: смещения и ширины -- из обращений в теле.
+			 * cc0 для этой цели работает с -xtemps (см. arch/python/code.c):
+			 * каждый параметр копируется во временную на входе, поэтому
+			 * в теле видны все параметры и их раскладка восстанавливается
+			 * точно -- как у вызывающего. */
 			np = 0;
 			for (k = 0; k < nitems; k++)
 				if (items[k].kind == 0)
 					scanparams(items[k].n);
 			{
-				int end = 4;
+				int off = ARGINIT / SZCHAR;
 				for (k = 0; k < np; k++) {
-					int e = poff[k] + ((pw[k] + 3) & ~3);
-					/* дыра = неиспользованный параметр перед
-					 * использованным: сопоставить нельзя */
-					if (poff[k] > end && poff[k] > ((end + 7) & ~7)) {
-						fprintf(stderr, "cc2.python: cannot map "
-						    "parameters (unused parameter "
-						    "before a used one)\n");
+					int al = talign_b(pty[k]);
+					off = (off + al - 1) & ~(al - 1);
+					if (poff[k] != off) {
+						fprintf(stderr, "cc2.python: %s: cannot map "
+						    "parameters (offset %d, expected %d; "
+						    "is cc0 run without -xtemps?)\n",
+						    fname[0] ? fname : nm, poff[k], off);
 						return 1;
 					}
-					end = e;
+					off += argadvance(pty[k]);
+				}
+			}
+			for (k = 0; k < np; k++)
+				pbad[k] = 0;
+			for (k = 0; k < nitems; k++)
+				if (items[k].kind == 0)
+					pscan(items[k].n);
+			/* в HEAP -- только параметры, к которым обращаются не чтением */
+			for (k = 0; k < np; k++)
+				if (pbad[k]) {
+					int e = poff[k] + ((pw[k] + 3) & ~3);
 					if (e > psize)
 						psize = e;
 				}
-				psize = (psize + 7) & ~7;
-			}
+			psize = (psize + 7) & ~7;
+			/* временные со взятым адресом -- слоты ниже локалов */
+			nmt = 0;
+			for (k = 0; k < nitems; k++)
+				if (items[k].kind == 0)
+					scanmemtemps(items[k].n, (autos + 15) & ~15);
+			frame = nmt ? ((autos + 15) & ~15) + 16 * nmt : autos;
+			/* кадр нужен, только если к нему обращаются: под -xtemps
+			 * у функции без массивов и взятых адресов его нет */
+			hasframe = psize > 0 || nmt > 0;
+			if (!hasframe)
+				for (k = 0; k < nitems && !hasframe; k++)
+					if (items[k].kind == 0 && uses_fb(items[k].n))
+						hasframe = 1;
 			/* выдать функцию */
 			printf("\ndef %s(", fname[0] ? fname : nm);
-			if (np)
-				printf("*_a");
+			for (k = 0; k < np; k++)
+				printf("%sp%d", k ? ", " : "", poff[k]);
 			printf("):\n");
-			printf("    global SP\n");
-			/* кадр в сырой памяти: локалы ниже fb, параметры выше */
-			printf("    fb = SP + %d\n", autos);
-			if (psize)
-				printf("    SP = fb + %d\n", psize);
-			else
-				printf("    SP = fb\n");
-			printf("    _reserve(SP)\n");
+			if (hasframe) {
+				printf("    global SP\n");
+				/* кадр в сырой памяти: локалы ниже fb, параметры выше */
+				printf("    fb = SP + %d\n", frame);
+				if (psize)
+					printf("    SP = fb + %d\n", psize);
+				else
+					printf("    SP = fb\n");
+				printf("    if SP > len(HEAP): _reserve(SP)\n");
+			}
 			printf("    t0 = 0\n    a0 = 0\n");
-			if (np)
-				printf("    _m = dict(_a)\n");
 			for (k = 0; k < np; k++) {
+				if (!pbad[k])
+					continue;
 				printf("    ");
 				emit_param_store(poff[k], pty[k]);
 				printf("\n");
@@ -1701,7 +1961,8 @@ int main(int argc, char **argv)
 					for (j = start + 1;
 					     j < nitems && items[j].kind == 0; j++)
 						emit_stmt(items[j].n);
-					printf("            SP = fb - %d\n", autos);
+					if (hasframe)
+						printf("            SP = fb - %d\n", frame);
 					printf("            return a0\n");
 				} else {
 					for (j = start + 1;
@@ -1714,13 +1975,18 @@ int main(int argc, char **argv)
 						emit_stmt(n);
 					}
 					if (lastgoto)
-						emit_stmt(lastgoto);
-					else if (j > start && j < nitems && items[j].kind == 1)
-						next = items[j].label;
-					if (next < 0)
-						next = retlbl;
-					printf("            pc = %d\n", next);
-					printf("            continue\n");
+						emit_stmt(lastgoto);   /* pc = ..; continue */
+					else if (j < nitems && items[j].kind == 1) {
+						/* провал в следующий сегмент: он идёт сразу
+						 * за этим, его проверка pc сработает без
+						 * нового витка цикла */
+						printf("            pc = %d\n", items[j].label);
+					} else {
+						if (next < 0)
+							next = retlbl;
+						printf("            pc = %d\n", next);
+						printf("            continue\n");
+					}
 				}
 				{
 					int oldstart = start;
@@ -1752,7 +2018,7 @@ int main(int argc, char **argv)
 			printf("    _argc, _argvp = _mkargv(_sys.argv)\n");
 			printf("    _r = _main(");
 			for (k = 0; k < main_pn; k++)
-				printf("%s(%d, %s)", k ? ", " : "", main_poff[k],
+				printf("%s%s", k ? ", " : "",
 				    k == 0 ? "_argc" : k == 1 ? "_argvp" : "0");
 			printf(")\n");
 		} else {

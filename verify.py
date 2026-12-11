@@ -82,6 +82,14 @@ CASES = [
     ("call-float-param", "float f(float x){return x*2;} int main(void){return (int)f(1.5f);}"),
     ("call-double-param", "double f(double x){return x+1;} int main(void){return (int)(f(1.25)*100);}"),
     ("call-many", "int f(int a,int b,int c,int d,int e,int g){return a+b+c+d+e+g;} int main(void){return f(1,2,3,4,5,6);}"),
+    # локалы и параметры -- переменные Python (cc0 -xtemps); со взятым адресом -- слот кадра
+    ("addr-param", "void inc(int *p){*p=*p+1;} int f(int a,int b){inc(&a);inc(&b);inc(&a);return a*10+b;} int main(void){return f(1,2);}"),
+    ("addr-ll-local", "void m3(long long *p){*p=*p*3+1;} int main(void){long long q=7;m3(&q);m3(&q);return (int)q;}"),
+    ("addr-recur", "void inc(int *p){*p=*p+1;} int r(int d){int x=d;int a[3];a[0]=d;if(d>0)r(d-1);inc(&x);return x-d+a[0];} int main(void){return r(5);}"),
+    ("arr-and-scalars", "int g(int *p){return *p;} int main(void){int a=1;int arr[4];int b=2;int c;arr[a&3]=5;c=g(&b);arr[1]=arr[1]+7;return a+arr[1]+c;}"),
+    ("call-unused-ll", "int f(int u,long long v,char c,int x){return x+c;} int main(void){return f(1,2,3,40);}"),
+    ("uchar-short-local", "int main(void){unsigned char uc=250;short sh=32000;uc+=10;sh+=1000;return uc+(sh&255);}"),
+    ("fnv-hash", "unsigned h(char *s){unsigned x=2166136261u;while(*s){x^=(unsigned char)*s++;x*=16777619u;}return x;} int main(void){return h(\"hello\")%251;}"),
 ]
 
 # Модель, которой обязана следовать каждая программа (спецификация, не кодоген):
@@ -127,6 +135,8 @@ MODEL_CASES = [
      int(U(2**62, N_UNS) < 2)),
     ("lazy-neg-uns", "unsigned a=0;a=a-1;return a>>31;",
      int(U(-1, N_UNS) >> 31)),
+    # возврат -- приведение к типу функции "как при присваивании"
+    ("ret-wrap-call", "return f(50000)<0;} int f(int a){return a*a;", int(W(50000**2, N_INT) < 0)),
     ("ll-ptr", "long long v=1;long long *p=&v;*p=*p<<100;return *p>0;", 1),
     # libc-подмножество цели python
     ("libc-string", 'char *s="hello";char *d=strdup(s);d[0]=72;return strlen(d)*10+strcmp(s,d);', 82),

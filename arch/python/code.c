@@ -164,6 +164,10 @@ void
 bjobcode(void)
 {
 	extern char *asspace;
+	/* python: скалярные локалы и параметры -- во временных (TEMP),
+	 * cc2.python делает из них переменные Python; со взятым адресом
+	 * они приходят как ADDROF(TEMP) и получают слот в кадре. */
+	xtemps = 1;
 	/* ".word" is not printed out for pdp11 as */
 	astypnames[INT] = astypnames[UNSIGNED] = "";
 	asspace = ".=.+"; /* advance counter, not .space */
