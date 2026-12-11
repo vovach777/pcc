@@ -1160,7 +1160,7 @@ static void emit_runtime(void)
 	printf("def _exit(n):\n"
 	       "    _sys.stdout.buffer.flush()\n"
 	       "    _sys.exit(n)\n");
-	printf("def _printf(fmt, *a):       # %%d %%i %%u %%x %%c %%s %%p, без ширины\n"
+	printf("def _fmt(fmt, a):          # %%d %%i %%u %%x %%c %%s %%p, без ширины\n"
 	       "    s = _cstr(fmt)\n"
 	       "    out = []\n"
 	       "    ai = 0\n"
@@ -1193,7 +1193,16 @@ static void emit_runtime(void)
 	       "            out.append(hex(int(v)))\n"
 	       "        else:\n"
 	       "            out.append('%%' + spec)\n"
-	       "    _sys.stdout.buffer.write(''.join(out).encode('latin1'))\n");
+	       "    return ''.join(out)\n");
+	printf("def _printf(fmt, *a):\n"
+	       "    _sys.stdout.buffer.write(_fmt(fmt, a).encode('latin1'))\n");
+	printf("def _fprintf(f, fmt, *a):   # fprintf(stderr, ...) -- в stderr\n"
+	       "    s = _fmt(fmt, a)\n"
+	       "    if f == 2:\n"
+	       "        _sys.stderr.write(s)\n"
+	       "        _sys.stderr.flush()\n"
+	       "    else:\n"
+	       "        _sys.stdout.buffer.write(s.encode('latin1'))\n");
 	printf("def _mkargv(lst):           # argv в HEAP: массив char*, NULL в конце\n"
 	       "    ptrs = []\n"
 	       "    for s in reversed(lst):\n"

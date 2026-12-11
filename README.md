@@ -88,7 +88,8 @@ N-типы из stdint.h возможны ровно те, что даёт ABI:
 
 Внешние функции (`_printf`, `_malloc`, `_getchar`, ...) вызываются обычными
 значениями и реализованы на Python: `malloc/calloc/free`, `memcpy/memset`,
-`printf` (без ширины), `putchar/getchar`, `exit`, `atoi`. `main` получает
+`printf`/`fprintf` (без ширины, `stderr` = поток 2), `putchar/getchar`,
+`exit`, `atoi`. Заголовки -- `arch/python/include/` (`cpp -I arch/python/include`). `main` получает
 настоящие argc/argv в куче, а её возврат становится кодом выхода процесса
 (значение печатается только при `PCC_ECHO_RESULT=1` -- для тестов).
 
