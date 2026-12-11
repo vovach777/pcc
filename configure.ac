@@ -23,6 +23,13 @@ wchar_type=INT
 
 case "$target_os" in
 
+    python)
+	targos=python
+	targmach=python
+	abi=python
+	wchar_type=USHORT
+	;;
+
     apple)
 	targos=apple
 	abi=classic68k
@@ -98,6 +105,7 @@ case "$target_os" in
 	abi=elf
 	stabs=yes
 	case "$target_cpu" in
+	    python) targmach=python abi=python targos=python stabs=no dwarf=no ;;
 	    arm*) targmach=arm ;;
 	    i?86) targmach=i386 ;;
 	    mips64el) targmach=mips64 ;;
@@ -113,6 +121,7 @@ case "$target_os" in
 	abi=elf
 	stabs=yes
 	case "$target_cpu" in
+	    python) targmach=python abi=python targos=python stabs=no dwarf=no ;;
 	    aarch64) targmach=aarch64 ;;
 	    arm*) targmach=arm ;;
 	    i?86) targmach=i386 ;;

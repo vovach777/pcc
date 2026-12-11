@@ -664,3 +664,12 @@ void stabs_struct(struct symtab *, struct attr *);
 
 #include <cxxdefs.h>
 
+
+/* toy30/python target: flags missing from the C++ frontend header */
+#ifndef SINSYS
+#define SINSYS 00020
+#endif
+#ifndef SSTMT
+#define SSTMT SINSYS
+#endif
+extern void p1nfree(void *);

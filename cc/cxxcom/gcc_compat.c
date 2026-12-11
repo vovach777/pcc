@@ -80,7 +80,8 @@ static struct kw {
 #define G77_INTEGER INT
 #define G77_UINTEGER UNSIGNED
 #else
-#error fix g77 stuff
+#define G77_INTEGER INT
+#define G77_UINTEGER UNSIGNED
 #endif
 #if SZFLOAT*2 == SZLONG
 #define G77_LONGINT LONG
@@ -89,7 +90,8 @@ static struct kw {
 #define G77_LONGINT LONGLONG
 #define G77_ULONGINT ULONGLONG
 #else
-#error fix g77 long stuff
+#define G77_LONGINT LONGLONG
+#define G77_ULONGINT ULONGLONG
 #endif
 
 static TWORD g77t[] = { G77_INTEGER, G77_UINTEGER, G77_LONGINT, G77_ULONGINT };

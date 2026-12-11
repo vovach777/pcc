@@ -220,8 +220,14 @@ builtin_cxz(P1ND *a, TWORD t, int isclz)
 	p = buildtree(CBRANCH, buildtree(GE, ccopy(t101), bcon(sz)), bcon(l15));
 	rn = cmop(rn, p);
 	if (isclz) {
+		/* старший бит проверяем явно: сдвиг не обязан заворачиваться
+		 * в знак (цели с bigint-регистрами) */
 		p = buildtree(CBRANCH,
-		    buildtree(GE, ccopy(t102), bcon(0)), bcon(l17));
+		    buildtree(EQ,
+			buildtree(AND, ccopy(t102),
+			    bcon((CONSZ)1 << (sz - 1))),
+			bcon(0)),
+		    bcon(l17));
 	} else {
 		p = buildtree(CBRANCH,
 		    buildtree(EQ, buildtree(AND, ccopy(t102), bcon(1)),

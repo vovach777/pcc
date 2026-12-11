@@ -1,0 +1,1402 @@
+/*
+ * cc2.python.c -- Python generator for Portable C Compiler.
+ *
+ * Input:  intermediate text produced by cc0 (lines: ! ^ " % # $).
+ * Output: Python source on stdout.
+ *
+ * Build: make python-backend
+ * Verify: python verify.py
+ *
+ * Модель целых (см. README):
+ *   - регистр (ALU)      : знаковый = Python bigint, беззнаковый = 150 бит;
+ *   - память             : сырые байты; заворот только при записи в целевой тип
+ *                          (или при явном приведении к нему).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include "../arch/python/macdefs.h"   /* SZINT, SZUNSIGNED, ... -- тот же ABI, что во фронтенде */
+
+#define MAXLINE 8192
+#define MAXNODE 262144
+
+/* базовые типы pcc */
+enum { T_VOID = 0, T_BOOL = 1, T_CHAR, T_UCHAR, T_SHORT, T_USHORT,
+       T_INT, T_UNSIGNED, T_LONG, T_ULONG, T_LONGLONG, T_ULONGLONG,
+       T_FLOAT, T_DOUBLE, T_LDOUBLE };
+
+typedef struct Node {
+	int op, ty;
+	long long val, rval;
+	char name[256];
+	struct Node *l, *r;
+} Node;
+
+typedef struct Item {
+	int kind;           /* 0=statement(node), 1=label */
+	int label;
+	Node *n;
+} Item;
+
+static char *lines[MAXNODE];
+static int nlines;
+static Node pool[MAXNODE];
+static int npool;
+static Item items[MAXNODE];
+static int nitems;
+
+/* параметры текущей функции: смещения от fb (положительные), ширины, типы */
+static int poff[64], pw[64], pty[64], np;
+
+static int is_leaf(int op)
+{
+	switch (op) {
+	case 2: case 6: case 7: case 8: case 4: case 5: case 47:
+		return 1;
+	}
+	return 0;
+}
+static int is_binary(int op)
+{
+	if (op >= 10 && op <= 21) return 1;
+	switch (op) {
+	case 25: case 26: case 27: case 28: case 29: case 30:
+	case 31: case 32: case 33: case 34: case 35: case 48:
+	case 49: case 50: case 51: case 55: case 41: case 43:
+	case 45: case 53: case 39: case 40:
+		return 1;
+	}
+	return 0;
+}
+static int is_compare(int op)
+{
+	return op >= 25 && op <= 34;
+}
+static const char *opname(int op)
+{
+	switch (op) {
+	case 10: return "+";
+	case 11: return "-";
+	case 12: return "/";
+	case 13: return "%";
+	case 14: return "*";
+	case 15: return "&";
+	case 16: return "|";
+	case 17: return "^";
+	case 18: return "<<";
+	case 19: return ">>";
+	case 25: return "==";
+	case 26: return "!=";
+	case 27: return "<=";
+	case 28: return "<";
+	case 29: return ">=";
+	case 30: return ">";
+	case 31: return "<=";   /* ULE */
+	case 32: return "<";    /* ULT */
+	case 33: return ">=";   /* UGE */
+	case 34: return ">";    /* UGT */
+	}
+	return "?";
+}
+
+/* --- модель типов --- */
+
+static int tybase(int ty) { return ty & 0x1f; }
+static int is_pointer(int ty) { return (ty & 0x60) == 0x20; }
+
+static int is_unsigned(int ty)
+{
+	switch (tybase(ty)) {
+	case T_UCHAR: case T_USHORT: case T_UNSIGNED:
+	case T_ULONG: case T_ULONGLONG:
+		return 1;
+	}
+	return 0;
+}
+
+/* размер в памяти, бит (кратен 8; тот же, что выделяет фронтенд) */
+static int tystore(int ty)
+{
+	static const int b[16] = { 0, SZBOOL, SZCHAR, SZCHAR, SZSHORT, SZSHORT,
+		SZINT, SZINT, SZLONG, SZLONG, SZLONGLONG, SZLONGLONG,
+		SZFLOAT, SZDOUBLE, SZLDOUBLE };
+	int base = tybase(ty);
+	return (base >= 0 && base < 16) ? b[base] : 0;
+}
+static int tybytes(int ty)
+{
+	return (tystore(ty) + 7) / 8;
+}
+
+/* семантическая ширина, бит: до неё приводится значение; 0 = не целое */
+static int tybits(int ty)
+{
+	return tystore(ty);
+}
+
+static int is_float(int ty)
+{
+	int base = tybase(ty);
+	return !is_pointer(ty) && (base == T_FLOAT || base == T_DOUBLE ||
+	    base == T_LDOUBLE);
+}
+static int is_f32(int ty) { return !is_pointer(ty) && tybase(ty) == T_FLOAT; }
+
+static void pads(int indent)
+{
+	int i;
+	for (i = 0; i < indent; i++) putchar(' ');
+}
+
+static int curline2;
+static Node *parse_node(void)
+{
+	char *p, *save;
+	int op, ty, k;
+	Node *n;
+	if (curline2 >= nlines || strncmp(lines[curline2], "\" ", 2) != 0)
+		return NULL;
+	p = lines[curline2++] + 2;
+	op = strtol(p, &save, 10); p = save;
+	ty = strtol(p, &save, 10); p = save;
+	strtol(p, &save, 10); p = save;         /* qual */
+	if (npool >= MAXNODE) { fprintf(stderr, "cc2.python: node pool full\n"); exit(1); }
+	n = &pool[npool++];
+	memset(n, 0, sizeof(*n));
+	n->op = op; n->ty = ty;
+	if (is_leaf(op)) {
+		while (*p == ' ') p++;
+		if (isdigit((unsigned char)*p) || *p == '-') {
+			n->val = strtoll(p, &save, 10); p = save;
+			/* REG/OREG/TEMP печатают ещё и номер */
+			if (op == 6 || op == 7 || op == 8) {
+				while (*p == ' ') p++;
+				n->rval = strtoll(p, &save, 10); p = save;
+			}
+		} else {
+			k = 0;
+			while (*p && *p != ' ' && *p != '\r' && *p != '\n' && k < 255)
+				n->name[k++] = *p++;
+			n->name[k] = 0;
+		}
+	} else if (op != 2 && op != 4) {
+		while (*p == ' ') p++;
+		n->rval = strtoll(p, &save, 10); p = save;
+	}
+	if (op == 2 || op == 4 || op == 53 || op == 9) {
+		while (*p == ' ') p++;
+		k = 0;
+		while (*p && *p != ' ' && *p != '\r' && *p != '\n' && k < 255)
+			n->name[k++] = *p++;
+		n->name[k] = 0;
+		if (op == 4 && !n->val && n->name[0] &&
+		    (isdigit((unsigned char)n->name[0]) || n->name[0] == '-')) {
+			n->val = strtoll(n->name, NULL, 10);
+		}
+	}
+	if (!is_leaf(op)) n->l = parse_node();
+	if (is_binary(op)) n->r = parse_node();
+	return n;
+}
+
+/* MINUS(REG r5, ICON off) -- локальная переменная на смещении off от кадра */
+static int slotoff(Node *n, long long *off)
+{
+	if (!n || n->op != 23) return 0;
+	n = n->l;
+	if (!n || n->op != 11) return 0;
+	if (!n->l || n->l->op != 6 || n->l->rval != 5) return 0;  /* r5 = frame */
+	if (!n->r || n->r->op != 4) return 0;
+	*off = n->r->val;
+	return 1;
+}
+
+/* DECREF типа: снять один уровень указателя */
+static int deref_ty(int ty)
+{
+	return ((ty >> 2) & ~0x1f) | (ty & 0x1f);
+}
+
+static void emit_expr(Node *n, int ty);
+static int objbytes(int ty);
+
+/* --- статические данные: объекты в низу HEAP ---
+ *
+ * IR печатает статику как ассемблерные строки:
+ *   _gv: / L251:                  -- метка объекта
+ *   *  <value>                    -- значение (ширина -- по типу из кода)
+ *   * \t.word 100 / \t.long L251    -- значение с директивой / адрес метки
+ *   .byte 141,142,0               -- байты (восьмеричные!)
+ *   .comm _buf,04                 -- неинициализированный, размер в восьмеричной
+ *   @f 1.5f / @d 2.25 / @x ...     -- float-константы (см. ninval)
+ * Код обращается к объекту через NAME (значение по адресу) и ICON с именем
+ * (сам адрес). Адреса -- индексы в HEAP, статика растёт от 8 вверх.
+ */
+#define MAXSTAT 1024
+struct statobj {
+	char name[64];
+	long long addr;
+	long long size;
+	long long off;          /* текущее смещение при измерении */
+};
+static struct statobj sobj[MAXSTAT];
+static int nsobj;
+static long long static_end;
+
+/* определённые в IR функции: их аргументы -- пары (смещение, значение);
+ * всё прочее -- внешние (libc), им аргументы передаются как значения */
+#define MAXFN 256
+static char deffn[MAXFN][64];
+static int ndeffn;
+
+static int is_defined_fn(const char *name)
+{
+	int i;
+	for (i = 0; i < ndeffn; i++)
+		if (strcmp(deffn[i], name) == 0)
+			return 1;
+	return 0;
+}
+
+/* параметры main: нужны точке входа для argc/argv */
+static int main_pn;
+static int main_poff[8];
+
+static int stat_find(const char *name)
+{
+	int i;
+	for (i = 0; i < nsobj; i++)
+		if (strcmp(sobj[i].name, name) == 0)
+			return i;
+	return -1;
+}
+
+static int stat_get(const char *name)
+{
+	int i = stat_find(name);
+	if (i >= 0)
+		return i;
+	if (nsobj >= MAXSTAT ||
+	    strlen(name) >= sizeof sobj[0].name)
+		return -1;
+	snprintf(sobj[nsobj].name, sizeof sobj[0].name, "%s", name);
+	sobj[nsobj].size = 0;
+	sobj[nsobj].off = 0;
+	nsobj++;
+	return nsobj - 1;
+}
+
+/* адрес статического объекта; -1 -- нет такого */
+static long long static_addr(const char *name)
+{
+	int i = stat_find(name);
+	return i < 0 ? -1 : sobj[i].addr;
+}
+
+/* ширина директивы данных в байтах (имена -- из astypnames pcc) */
+static int dirwidth(const char *dir)
+{
+	if (strcmp(dir, ".byte") == 0) return SZCHAR / 8;
+	if (strcmp(dir, ".short") == 0) return SZSHORT / 8;
+	if (strcmp(dir, ".word") == 0) return SZINT / 8;
+	if (strcmp(dir, ".long") == 0) return SZLONG / 8;
+	if (strcmp(dir, ".quad") == 0) return SZLONGLONG / 8;
+	return 0;
+}
+
+/* тип доступа к имени из кода: NAME -- объект, ICON -- адрес */
+#define MAXACC 512
+static struct { char name[64]; int w; } acc[MAXACC];
+static int nacc;
+
+static int acc_width(const char *name)
+{
+	int i;
+	for (i = 0; i < nacc; i++)
+		if (strcmp(acc[i].name, name) == 0)
+			return acc[i].w;
+	return 4;                               /* разумное умолчание */
+}
+
+/* разобранная строка данных */
+enum { D_NONE, D_LABEL, D_COMM, D_BYTE, D_WORD, D_FLTF, D_FLTX };
+struct dline {
+	int kind;
+	char name[64];
+	long long val;
+	int width;
+	char sym[64];
+	char rest[128];
+	int ftype;
+	unsigned w0, w1;
+};
+
+static int is_label_line(const char *ln)
+{
+	const char *c;
+	if (!isalpha((unsigned char)ln[0]) && ln[0] != '_')
+		return 0;
+	c = strchr(ln, ':');
+	if (!c)
+		return 0;
+	for (c++; *c; c++)
+		if (*c != '\n' && *c != '\r')
+			return 0;
+	return 1;
+}
+
+/* распознать строку данных IR; возвращает 0, если это не данные */
+static int parse_data(const char *ln, struct dline *d)
+{
+	char dir[32] = "", tok[128];
+	const char *p;
+	int i;
+
+	d->kind = D_NONE;
+	d->sym[0] = 0;
+	d->width = 0;
+	if (is_label_line(ln)) {
+		i = (int)strcspn(ln, ":\r\n");
+		if (i >= (int)sizeof d->name) i = sizeof d->name - 1;
+		memcpy(d->name, ln, i);
+		d->name[i] = 0;
+		d->kind = D_LABEL;
+		return 1;
+	}
+	if (strncmp(ln, ".comm ", 6) == 0) {
+		char nm[64];
+		unsigned long sz;
+		if (sscanf(ln + 6, "%63[^,],%lo", nm, &sz) == 2) {
+			snprintf(d->name, sizeof d->name, "%s", nm);
+			d->val = (long long)sz;
+			d->kind = D_COMM;
+			return 1;
+		}
+		return 0;
+	}
+	if (strncmp(ln, ".byte ", 6) == 0) {
+		snprintf(d->rest, sizeof d->rest, "%s", ln + 6);
+		d->kind = D_BYTE;
+		return 1;
+	}
+	if (ln[0] == '@') {
+		p = ln + 2;
+		while (*p == ' ') p++;
+		if (ln[1] == 'x') {
+			sscanf(p, "%d %x %x", &d->ftype, &d->w0, &d->w1);
+			d->kind = D_FLTX;
+			return 1;
+		}
+		if (ln[1] == 'f' || ln[1] == 'd') {
+			snprintf(d->rest, sizeof d->rest, "%s", p);
+			/* хвост строки: убрать пробелы и перевод строки */
+			for (i = (int)strlen(d->rest) - 1; i >= 0 &&
+			    (d->rest[i] == ' ' || d->rest[i] == '\t' ||
+			     d->rest[i] == '\r' || d->rest[i] == '\n'); i--)
+				d->rest[i] = 0;
+			d->kind = D_FLTF;
+			d->name[0] = ln[1];      /* 'f' или 'd' */
+			return 1;
+		}
+		return 0;
+	}
+	if (ln[0] != '*')
+		return 0;
+	p = ln + 1;
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p == '.') {                        /* директива */
+		i = 0;
+		while (*p && *p != ' ' && *p != '\t' && i < (int)sizeof dir - 1)
+			dir[i++] = *p++;
+		dir[i] = 0;
+		while (*p == ' ' || *p == '\t') p++;
+	}
+	i = 0;
+	while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+	    i < (int)sizeof tok - 1)
+		tok[i++] = *p++;
+	tok[i] = 0;
+	if (tok[0] == 0)
+		return 0;
+	d->width = dirwidth(dir);
+	d->kind = D_WORD;
+	if (isdigit((unsigned char)tok[0]) || tok[0] == '-')
+		d->val = strtoll(tok, NULL, 10);
+	else
+		snprintf(d->sym, sizeof d->sym, "%s", tok);
+	return 1;
+}
+
+/* запомнить ширину доступа к имени из строки кода: NAME -- объект, ICON -- адрес */
+static void note_access(const char *ln)
+{
+	int op, ty;
+	char nm[64];
+	const char *last;
+
+	if (sscanf(ln + 2, "%d %d", &op, &ty) != 2)
+		return;
+	if (op != 2 && op != 4)
+		return;
+	/* последний токен -- имя, если оно не числовое */
+	last = ln + 2;
+	{
+		const char *q = last, *t = last;
+		while (*q) {
+			if (*q == ' ' || *q == '\t') {
+				if (t != q) last = t;
+				t = q + 1;
+			}
+			q++;
+		}
+		if (t != q) last = t;
+	}
+	{
+		int i = 0;
+		while (*last && *last != ' ' && *last != '\t' &&
+		    *last != '\n' && *last != '\r' && i < 63)
+			nm[i++] = *last++;
+		nm[i] = 0;
+	}
+	if (nm[0] == 0 || isdigit((unsigned char)nm[0]) || nm[0] == '-')
+		return;
+	if (nacc < MAXACC) {
+		snprintf(acc[nacc].name, sizeof acc[0].name, "%s", nm);
+		acc[nacc].w = objbytes(op == 2 ? ty : deref_ty(ty));
+		nacc++;
+	}
+}
+
+/* следующий восьмеричный байт из ".byte 141,142,0"; -1 -- конец */
+static long long next_oct(const char **qp)
+{
+	const char *q = *qp;
+	long long v;
+	while (*q == ',' || *q == ' ' || *q == '\t')
+		q++;
+	if (!isdigit((unsigned char)*q)) {
+		*qp = q;
+		return -1;
+	}
+	v = strtoll(q, (char **)&q, 8);
+	*qp = q;
+	return v;
+}
+
+/* проход 1: размеры объектов и адреса */
+static void measure_statics(void)
+{
+	struct dline d;
+	int i, cur = -1;
+
+	for (i = 0; i < nlines; i++) {
+		if (!parse_data(lines[i], &d))
+			continue;
+		switch (d.kind) {
+		case D_LABEL:
+			cur = stat_get(d.name);
+			break;
+		case D_COMM:
+			cur = stat_get(d.name);
+			if (cur >= 0 && d.val > sobj[cur].size)
+				sobj[cur].size = d.val;
+			break;
+		case D_WORD:
+			if (cur < 0) break;
+			sobj[cur].off += d.width ? d.width :
+			    (d.sym[0] ? acc_width(d.sym) : acc_width(sobj[cur].name));
+			break;
+		case D_BYTE: {
+			const char *q = d.rest;
+			int nb = 0;
+			while (next_oct(&q) >= 0)
+				nb++;
+			if (cur >= 0) sobj[cur].off += nb;
+			break;
+		}
+		case D_FLTF:
+			if (cur >= 0) sobj[cur].off += d.name[0] == 'f' ? 4 : 8;
+			break;
+		case D_FLTX:
+			if (cur >= 0) sobj[cur].off += d.ftype == T_FLOAT ? 4 : 8;
+			break;
+		}
+		if (cur >= 0 && sobj[cur].off > sobj[cur].size)
+			sobj[cur].size = sobj[cur].off;
+	}
+	/* адреса: 8, 16-байтное выравнивание, без наложений */
+	static_end = 8;
+	for (i = 0; i < nsobj; i++) {
+		sobj[i].addr = (static_end + 15) & ~15;
+		static_end = sobj[i].addr + (sobj[i].size > 0 ? sobj[i].size : 1);
+		sobj[i].off = 0;
+	}
+}
+
+/* проход 2: значения в HEAP (после присвоения адресов) */
+static void emit_statics(void)
+{
+	struct dline d;
+	int i, cur = -1;
+
+	for (i = 0; i < nlines; i++) {
+		if (!parse_data(lines[i], &d))
+			continue;
+		if (d.kind == D_LABEL) {
+			cur = stat_find(d.name);
+			continue;
+		}
+		if (d.kind == D_COMM || cur < 0)
+			continue;
+		{
+			long long a = sobj[cur].addr + sobj[cur].off;
+			switch (d.kind) {
+			case D_WORD: {
+				int w = d.width ? d.width : acc_width(sobj[cur].name);
+				if (d.sym[0]) {
+					long long t = static_addr(d.sym);
+					printf("_st%d(HEAP, %lld, %lld)\n", w, a, t);
+				} else {
+					printf("_st%d(HEAP, %lld, %lld)\n", w, a,
+					    d.val);
+				}
+				sobj[cur].off += w;
+				break;
+			}
+			case D_BYTE: {
+				const char *q = d.rest;
+				long long n = 0, v;
+				printf("HEAP[%lld:%lld] = bytes([", a, a);
+				while ((v = next_oct(&q)) >= 0) {
+					printf("%s%lld", n ? ", " : "", v);
+					n++;
+				}
+				printf("])\n");
+				sobj[cur].off += n;
+				break;
+			}
+			case D_FLTF:
+				if (d.name[0] == 'f')
+					printf("_stf(HEAP, %lld, f32(_num('%s')))\n",
+					    a, d.rest);
+				else
+					printf("_std(HEAP, %lld, _num('%s'))\n",
+					    a, d.rest);
+				sobj[cur].off += d.name[0] == 'f' ? 4 : 8;
+				break;
+			case D_FLTX:
+				if (d.ftype == T_FLOAT) {
+					printf("_stf(HEAP, %lld, f32(_dec('f', 0x%x, 0x%x)))\n",
+					    a, d.w0, d.w1);
+					sobj[cur].off += 4;
+				} else {
+					printf("_std(HEAP, %lld, _dec('d', 0x%x, 0x%x))\n",
+					    a, d.w0, d.w1);
+					sobj[cur].off += 8;
+				}
+				break;
+			}
+		}
+	}
+}
+
+/* --- параметры функции --- */
+
+static int is_framereg(Node *n)
+{
+	return n && n->op == 6 && n->rval == 5;
+}
+
+/* PLUS(REG r5, ICON off) -- адрес параметра */
+static int is_slotplus(Node *n, int *off)
+{
+	if (!n || n->op != 10 || !n->r || n->r->op != 4)
+		return 0;
+	if (!is_framereg(n->l))
+		return 0;
+	*off = (int)n->r->val;
+	return 1;
+}
+
+static void addparam(int off, int w, int ty)
+{
+	int i, j;
+	for (i = 0; i < np; i++) {
+		if (poff[i] == off) {
+			if (w > pw[i]) { pw[i] = w; pty[i] = ty; }
+			return;
+		}
+		if (poff[i] > off)
+			break;
+	}
+	if (np >= 64)
+		return;
+	for (j = np; j > i; j--) {
+		poff[j] = poff[j-1];
+		pw[j] = pw[j-1];
+		pty[j] = pty[j-1];
+	}
+	poff[i] = off;
+	pw[i] = w;
+	pty[i] = ty;
+	np++;
+}
+
+static void scanparams(Node *n)
+{
+	int off;
+	if (!n)
+		return;
+	if (n->op == 23 && n->l && is_slotplus(n->l, &off)) {
+		addparam(off, objbytes(n->ty), n->ty);
+		return;
+	}
+	if (is_slotplus(n, &off)) {
+		/* адрес параметра: ширина -- у объекта под указателем */
+		addparam(off, objbytes(deref_ty(n->ty)), deref_ty(n->ty));
+	}
+	scanparams(n->l);
+	scanparams(n->r);
+}
+
+/* ширина объекта в байтах: указатель -- SZPOINT, остальное -- по типу */
+static int objbytes(int ty)
+{
+	if (is_pointer(ty))
+		return (SZPOINT(ty) + 7) / SZCHAR;
+	return tybytes(ty);
+}
+
+/* маска ширины b как Python-литерал */
+static void emit_mask(int b)
+{
+	if (b < 64)
+		printf("0x%llx", (1ULL << b) - 1);
+	else
+		printf("0xffffffffffffffff");
+}
+
+/* префикс чтения объекта типа ty из HEAP по адресу.
+ * Возвращает вид суффикса: 0 = ")", 1 = ")[0]", 2 = ")[0], b)". */
+static int emit_load_pre(int ty)
+{
+	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+	if (is_pointer(ty)) { printf("_ld8(HEAP, "); return 1; }
+	if (base == T_FLOAT) { printf("_ldf(HEAP, "); return 1; }
+	if (base == T_DOUBLE || base == T_LDOUBLE) {
+		printf("_ldd(HEAP, ");
+		return 1;
+	}
+	if (n == 16) {
+		printf(is_unsigned(ty) ? "_ldu16(" : "_ld16(");
+		return 0;
+	}
+	if (is_unsigned(ty)) { printf("_ld%d(HEAP, ", n); return 1; }
+	if (b == 8 * n) { printf("_lds%d(HEAP, ", n); return 1; }
+	printf("W(_ld%d(HEAP, ", n);
+	return 2;
+}
+static void emit_load_post(int ty, int k)
+{
+	if (k == 1) printf(")[0]");
+	else if (k == 2) printf(")[0], %d)", tybits(ty));
+	else printf(")");
+}
+
+/* запись rhs в объект lhs = UMUL(адрес): единственное место заворота */
+static void emit_mem_store(Node *lhs, Node *rhs, int rty)
+{
+	long long off;
+	int ty = lhs->ty;
+	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+
+	if (is_pointer(ty)) printf("_st8(HEAP, ");
+	else if (base == T_FLOAT) printf("_stf(HEAP, ");
+	else if (base == T_DOUBLE || base == T_LDOUBLE) printf("_std(HEAP, ");
+	else if (n == 16) printf("_st16(");
+	else printf("_st%d(HEAP, ", n);
+
+	if (lhs->op == 2) {
+		long long a = static_addr(lhs->name);
+		if (a < 0) {
+			fprintf(stderr, "cc2.python: unknown static object '%s'\n",
+			    lhs->name);
+			exit(1);
+		}
+		printf("%lld", a + (long long)lhs->val);
+	} else if (slotoff(lhs, &off))
+		printf("fb-%lld", off);
+	else
+		emit_expr(lhs->l, lhs->l ? lhs->l->ty : ty);
+
+	printf(", ");
+	emit_expr(rhs, rty);
+	if (n != 16 && !is_float(ty)) {
+		printf(" & ");
+		if (is_pointer(ty)) printf("0xffffffffffffffff");
+		else emit_mask(b);
+	}
+	printf(")");
+}
+
+/* аргументы вызова: цепочка CM и обёртки FUNARG */
+static void flatten_args(Node *n, Node **out, int *cnt)
+{
+	if (!n || *cnt >= 64)
+		return;
+	if (n->op == 48) {                      /* CM */
+		flatten_args(n->l, out, cnt);
+		flatten_args(n->r, out, cnt);
+		return;
+	}
+	if (n->op == 57) {                     /* FUNARG */
+		if (n->l)
+			out[(*cnt)++] = n->l;
+		return;
+	}
+	out[(*cnt)++] = n;                     /* старый стиль: аргумент напрямую */
+}
+
+/* выравнивание объекта в байтах -- из того же macdefs.h, что у фронтенда */
+static int talign_b(int ty)
+{
+	if (is_pointer(ty))
+		return ALPOINT / SZCHAR;
+	switch (tybase(ty)) {
+	case T_CHAR: case T_UCHAR: return ALCHAR / SZCHAR;
+	case T_SHORT: case T_USHORT: return ALSHORT / SZCHAR;
+	case T_INT: case T_UNSIGNED: return ALINT / SZCHAR;
+	case T_LONG: case T_ULONG: return ALLONG / SZCHAR;
+	case T_LONGLONG: case T_ULONGLONG: return ALLONGLONG / SZCHAR;
+	case T_FLOAT: return ALFLOAT / SZCHAR;
+	case T_DOUBLE: case T_LDOUBLE: return ALDOUBLE / SZCHAR;
+	}
+	return ALPOINT / SZCHAR;
+}
+
+/* сколько байт занимает аргумент в области параметров */
+static int argadvance(int ty)
+{
+	int s = objbytes(ty);
+	if (s < 4) s = 4;
+	return (s + 3) & ~3;
+}
+
+/* запись аргумента _m[off] в слот параметра типа ty по адресу fb+off */
+static void emit_param_store(int off, int ty)
+{
+	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+	if (is_pointer(ty))
+		printf("_st8(HEAP, fb+%d, (_m[%d]) & 0xffffffffffffffff)",
+		    off, off);
+	else if (base == T_FLOAT)
+		printf("_stf(HEAP, fb+%d, _m[%d])", off, off);
+	else if (base == T_DOUBLE || base == T_LDOUBLE)
+		printf("_std(HEAP, fb+%d, _m[%d])", off, off);
+	else if (n == 16)
+		printf("_st16(fb+%d, _m[%d])", off, off);
+	else {
+		printf("_st%d(HEAP, fb+%d, (_m[%d]) & ", n, off, off);
+		emit_mask(b);
+		printf(")");
+	}
+}
+
+static void emit_expr(Node *n, int ty)
+{
+	long long off;
+	if (!n) { printf("None"); return; }
+	switch (n->op) {
+	case 41: case 42: {                    /* CALL / UCALL */
+		Node *args[64];
+		int narg = 0, i;
+		if (!n->l || n->l->op != 4 || n->l->name[0] == 0) {
+			fprintf(stderr, "cc2.python: indirect call "
+			    "(function pointer) not supported\n");
+			exit(1);
+		}
+		if (n->op == 41 && n->r)
+			flatten_args(n->r, args, &narg);
+		printf("%s(", n->l->name);
+		if (!is_defined_fn(n->l->name)) {
+			/* внешняя (libc): обычные значения */
+			for (i = 0; i < narg; i++) {
+				if (i) printf(", ");
+				emit_expr(args[i], args[i]->ty);
+			}
+		} else {
+			/* своя функция: аргумент -- пара (смещение, значение) */
+			int off = ARGINIT / SZCHAR;
+			for (i = 0; i < narg; i++) {
+				int al = talign_b(args[i]->ty);
+				off = (off + al - 1) & ~(al - 1);
+				if (i) printf(", ");
+				printf("(%d, ", off);
+				emit_expr(args[i], args[i]->ty);
+				printf(")");
+				off += argadvance(args[i]->ty);
+			}
+		}
+		putchar(')');
+		return;
+	}
+	case 4:
+		/* константа беззнакового типа: во фронтенде она лежит в CONSZ со знаком */
+		if (n->name[0] && !isdigit((unsigned char)n->name[0]) &&
+		    n->name[0] != '-') {
+			long long a = static_addr(n->name);
+			if (a < 0) {
+				fprintf(stderr, "cc2.python: unknown symbol '%s'\n",
+				    n->name);
+				exit(1);
+			}
+			printf("%lld", a + (long long)n->val);
+			return;
+		}
+		if (is_unsigned(n->ty))
+			printf("U(%lld, %d)", n->val, tybits(n->ty));
+		else
+			printf("%lld", n->val);
+		return;
+	case 5:                 /* FCON без исходного текста не доживает до сюда */
+		fprintf(stderr, "cc2.python: float constant without source text\n");
+		exit(1);
+	case 2: {                               /* статический объект: по адресу */
+		long long a = static_addr(n->name);
+		int k;
+		if (a < 0) {
+			fprintf(stderr, "cc2.python: unknown static object '%s'\n",
+			    n->name);
+			exit(1);
+		}
+		k = emit_load_pre(n->ty);
+		printf("%lld", a + (long long)n->val);
+		emit_load_post(n->ty, k);
+		return;
+	}
+	case 8:
+		printf("t%d", (int)n->rval);
+		return;
+	case 6:
+		if (n->rval == 5) printf("fb");
+		else printf("a%d", (int)n->rval);
+		return;
+	case 7:
+		printf("a%d", (int)n->rval);
+		return;
+	case 23: {                              /* разыменование: загрузка по адресу */
+		int ty2 = n->ty, k;
+		if (tybits(ty2) == 0 && !is_float(ty2) && !is_pointer(ty2)) {
+			/* не скаляр (структура и т.п.) -- не поддержано */
+			emit_expr(n->l, ty);
+			return;
+		}
+		k = emit_load_pre(ty2);
+		if (slotoff(n, &off)) printf("fb-%lld", off);
+		else emit_expr(n->l, n->l ? n->l->ty : ty2);
+		emit_load_post(ty2, k);
+		return;
+	}
+	case 24:
+		printf("-"); emit_expr(n->l, ty); return;
+	case 20:
+		printf("~"); emit_expr(n->l, ty); return;
+	case 37: {                              /* SCONV: приведение к целевому типу */
+		int tb, sb, bits;
+		/* цель приведения -- own тип узла, а не тип объемлющего выражения */
+		int tty = n->ty;
+		if (is_pointer(tty)) { emit_expr(n->l, n->l ? n->l->ty : tty); return; }
+		tb = tybase(tty);
+		sb = n->l ? tybase(n->l->ty) : T_INT;
+		if (tb == T_FLOAT || tb == T_DOUBLE || tb == T_LDOUBLE) {
+			/* целое -> float; float -> более узкий/широкий float */
+			int srcfloat = (sb >= T_FLOAT && sb <= T_LDOUBLE);
+			printf(tb == T_FLOAT ? "f32(" : "float(");
+			if (srcfloat)
+				emit_expr(n->l, n->l->ty);
+			else if (is_unsigned(sb)) {
+				printf("U(");
+				emit_expr(n->l, n->l->ty);
+				printf(", %d)", tybits(n->l->ty));
+			} else
+				emit_expr(n->l, n->l->ty);
+			putchar(')');
+			return;
+		}
+		if (sb == T_FLOAT || sb == T_DOUBLE || sb == T_LDOUBLE) {
+			/* float -> целое: усечение к нулю, потом заворот */
+			if (is_unsigned(tb))
+				printf("U(int(");
+			else
+				printf("W(int(");
+			emit_expr(n->l, n->l->ty);
+			printf("), %d)", tybits(tty));
+			return;
+		}
+		bits = tybits(tty);
+		if (bits == 0) { emit_expr(n->l, n->l ? n->l->ty : ty); return; }
+		if (is_unsigned(tb)) {
+			printf("U(");
+			emit_expr(n->l, n->l ? n->l->ty : ty);
+			printf(", %d)", tybits(tty));
+			return;
+		}
+		/* знаковое -> более широкое знаковое: регистр уже bigint, тождество */
+		if (!is_unsigned(sb) && tybits(sb) && tybits(sb) < bits) {
+			emit_expr(n->l, n->l ? n->l->ty : ty);
+			return;
+		}
+		printf("W(");
+		emit_expr(n->l, n->l ? n->l->ty : ty);
+		printf(", %d)", bits);
+		return;
+	}
+	case 38: case 52:
+		emit_expr(n->l, ty); return;
+	}
+	if (is_binary(n->op)) {
+		const char *op = opname(n->op);
+		int uns = is_unsigned(ty);
+		int nb = tybits(ty);
+		if (strcmp(op, "?") == 0) { emit_expr(n->l, ty); return; }
+		/* float (32 бита) -- через numpy; double -- нативный float Python */
+		if (is_f32(ty) && (n->op == 10 || n->op == 11 ||
+		    n->op == 12 || n->op == 14)) {
+			const char *fn = n->op == 10 ? "fadd" : n->op == 11 ? "fsub" :
+			                 n->op == 12 ? "fdiv" : "fmul";
+			printf("%s(", fn);
+			emit_expr(n->l, ty);
+			printf(", ");
+			emit_expr(n->r, ty);
+			putchar(')');
+			return;
+		}
+		if (!is_float(ty) && !uns && (n->op == 12 || n->op == 13)) {
+			/* знаковое деление: как в C -- к нулю, а не вниз */
+			printf(n->op == 12 ? "tdiv(" : "tmod(");
+			emit_expr(n->l, ty);
+			printf(", ");
+			emit_expr(n->r, ty);
+			putchar(')');
+			return;
+		}
+		if (uns && (is_compare(n->op) || n->op == 19 ||
+		    n->op == 12 || n->op == 13)) {
+			/* точка наблюдения: смотрят на биты значения -- приводим к N.
+			 * N берётся из типа самой операции. */
+			printf("U(");
+			emit_expr(n->l, ty);
+			printf(", %d) %s U(", nb, n->op == 12 ? "//" : op);
+			emit_expr(n->r, ty);
+			printf(", %d)", nb);
+			return;
+		}
+		/* остальные операции -- bigint без маски: она нужна только
+		 * в точках наблюдения (маска коммутирует с + - * & | ^ <<). */
+		putchar('(');
+		emit_expr(n->l, ty);
+		printf(" %s ", op);
+		emit_expr(n->r, ty);
+		putchar(')');
+		return;
+	}
+	emit_expr(n->l, ty);
+}
+
+static void emit_stmt(Node *n)
+{
+	if (!n) return;
+	if (n->op == 49) {  /* ASSIGN */
+		pads(12);
+		if (n->l && (n->l->op == 23 || n->l->op == 2)) {  /* запись в объект */
+			emit_mem_store(n->l, n->r, n->ty);
+			putchar('\n');
+			return;
+		}
+		if (n->l && n->l->op == 8)
+			printf("t%d = ", (int)n->l->rval);  /* регистр: без заворота */
+		else if (n->l && n->l->op == 6)
+			printf("a%d = ", (int)n->l->val);
+		else {
+			emit_expr(n->l, n->ty);
+			printf(" = ");
+		}
+		emit_expr(n->r, n->ty);
+		printf("\n");
+		return;
+	}
+	if (n->op == 54) {  /* GOTO */
+		pads(12);
+		printf("pc = %lld\n", n->l ? n->l->val : n->rval);
+		pads(12);
+		printf("continue\n");
+		return;
+	}
+	if (n->op == 35) {  /* CBRANCH: if cond goto label */
+		pads(12);
+		printf("if (");
+		/* логический контекст -- точка наблюдения для беззнакового */
+		if (n->l && is_unsigned(n->l->ty)) {
+			printf("U(");
+			emit_expr(n->l, n->l->ty);
+			printf(", %d)", tybits(n->l->ty));
+		} else
+			emit_expr(n->l, n->l ? n->l->ty : 6);
+		printf("):\n");
+		pads(16);
+		printf("pc = %lld\n", n->rval ? n->rval :
+		       (n->r ? (n->r->name[0] ? strtoll(n->r->name, NULL, 10)
+					      : n->r->val) : 0));
+		pads(16);
+		printf("continue\n");
+		return;
+	}
+	pads(12);
+	emit_expr(n, n->ty);
+	printf("\n");
+}
+
+/* Рантайм, вшиваемый в каждую сгенерированную программу. */
+static void emit_runtime(void)
+{
+	printf("# generated by pcc cc2.python\n");
+	printf("import sys as _sys, os as _os\n");
+	printf("_sys.setrecursionlimit(100000)   # глубокая рекурсия C-функций\n");
+	printf("import numpy as np\n");
+	printf("from struct import Struct\n");
+	printf("HEAP = bytearray(1 << 20)     # общая куча: статика, кадры, malloc\n");
+	printf("def _reserve(n):\n"
+	       "    if n > len(HEAP):\n"
+	       "        HEAP.extend(bytearray(n - len(HEAP)))\n");
+	printf("def _alloc(n):               # bump-аллокатор: free не нужен, память держит GC\n"
+	       "    global HP\n"
+	       "    p = HP\n"
+	       "    HP += (n + 7) & ~7\n"
+	       "    _reserve(HP)\n"
+	       "    return p\n");
+	printf("def W(x, b):                 # приведение к знаковому типу шириной b\n"
+	       "    x &= (1 << b) - 1\n"
+	       "    return x - (1 << b) if x & (1 << (b - 1)) else x\n");
+	printf("def U(x, b): return x & ((1 << b) - 1)   # к беззнаковому шириной b\n");
+	printf("def tdiv(a, b):              # деление и остаток как в C -- к нулю\n"
+	       "    q = abs(a) // abs(b)\n"
+	       "    return -q if (a < 0) != (b < 0) else q\n");
+	printf("def tmod(a, b): return a - tdiv(a, b) * b\n");
+	printf("def f32(x): return np.float32(x)         # C float: 32 бита\n");
+	printf("def fadd(a, b): return np.float32(a) + np.float32(b)\n");
+	printf("def fsub(a, b): return np.float32(a) - np.float32(b)\n");
+	printf("def fmul(a, b): return np.float32(a) * np.float32(b)\n");
+	printf("def fdiv(a, b): return np.float32(a) / np.float32(b)\n");
+	/* доступ к памяти по байтовому адресу: предкомпилированные Struct
+	 * (бенч: pack_into/unpack_from ~= memoryview и быстрее int.to_bytes) */
+	printf("_Sb, _SB = Struct('<b'), Struct('<B')\n");
+	printf("_Sh, _SH = Struct('<h'), Struct('<H')\n");
+	printf("_Si, _SI = Struct('<i'), Struct('<I')\n");
+	printf("_Sq, _SQ = Struct('<q'), Struct('<Q')\n");
+	printf("_Sf, _Sd = Struct('<f'), Struct('<d')\n");
+	printf("_ld1, _ld2, _ld4, _ld8 = (_SB.unpack_from, _SH.unpack_from,\n"
+	       "                         _SI.unpack_from, _SQ.unpack_from)\n");
+	printf("_lds1, _lds2, _lds4, _lds8 = (_Sb.unpack_from, _Sh.unpack_from,\n"
+	       "                            _Si.unpack_from, _Sq.unpack_from)\n");
+	printf("_st1, _st2, _st4, _st8 = (_SB.pack_into, _SH.pack_into,\n"
+	       "                         _SI.pack_into, _SQ.pack_into)\n");
+	printf("_ldf, _ldd = _Sf.unpack_from, _Sd.unpack_from\n");
+	printf("_stf, _std = _Sf.pack_into, _Sd.pack_into\n");
+	printf("M64 = (1 << 64) - 1\n");
+	printf("def _ld16(a):\n"
+	       "    v = _ld8(HEAP, a)[0] | (_ld8(HEAP, a + 8)[0] << 64)\n"
+	       "    return v - (1 << 128) if v & (1 << 127) else v\n");
+	printf("def _st16(a, v):\n"
+	       "    v &= (1 << 128) - 1\n"
+	       "    _st8(HEAP, a, v & M64)\n"
+	       "    _st8(HEAP, a + 8, v >> 64)\n");
+	printf("def _ldu16(a):              # беззнаковое 128-битное: без знака\n"
+	       "    return _ld8(HEAP, a)[0] | (_ld8(HEAP, a + 8)[0] << 64)\n");
+	printf("def _num(s):                # C-литерал -> Python float\n"
+	       "    s = s.rstrip('fFlL')\n"
+	       "    return float.fromhex(s) if 'x' in s.lower() else float(s)\n");
+	printf("def _dec(t, w0, w1):        # scon pcc: знак, exp(8, bias 128), мантисса\n"
+	       "    e = ((w0 >> 7) & 0xff) - 128\n"
+	       "    if t == 'f':            # float: 24 бита, одно слово\n"
+	       "        m = (((w0 & 0x7f) | 0x80) << 16) | (w0 >> 16)\n"
+	       "        n = 24\n"
+	       "    else:                   # double: 56 бит, два слова (половинки в обратном порядке)\n"
+	       "        m = (((w0 & 0x7f) | 0x80) << 48) | ((w0 >> 16) << 32) | \\\n"
+	       "            ((w1 & 0xffff) << 16) | (w1 >> 16)\n"
+	       "        n = 56\n"
+	       "    if m == 0:\n"
+	       "        return 0.0\n"
+	       "    v = float(m) * 2.0 ** (e - n)\n"
+	       "    return -v if w0 & 0x8000 else v\n");
+	/* --- подмножество libc --- */
+	printf("def _cstr(p):               # C-строка в HEAP -> str\n"
+	       "    e = p\n"
+	       "    while HEAP[e] != 0:\n"
+	       "        e += 1\n"
+	       "    return HEAP[p:e].decode('latin1')\n");
+	printf("_malloc = _alloc\n");
+	printf("def _calloc(n, sz):\n"
+	       "    p = _alloc(n * sz)\n"
+	       "    HEAP[p:p+n*sz] = bytes(n * sz)\n"
+	       "    return p\n");
+	printf("def _free(p): pass          # память держит GC\n");
+	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n");
+	printf("def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n");
+	printf("def _putchar(c):\n"
+	       "    _sys.stdout.buffer.write(bytes([c & 0xff]))\n"
+	       "    return c & 0xff\n");
+	printf("def _getchar():\n"
+	       "    b = _sys.stdin.buffer.read(1)\n"
+	       "    return b[0] if b else -1\n");
+	printf("def _atoi(p):\n"
+	       "    s = _cstr(p).strip()\n"
+	       "    n = 0\n"
+	       "    i = 1 if s[:1] == '-' else 0\n"
+	       "    while i < len(s) and s[i].isdigit():\n"
+	       "        n = n * 10 + int(s[i])\n"
+	       "        i += 1\n"
+	       "    return -n if s[:1] == '-' else n\n");
+	printf("def _exit(n):\n"
+	       "    _sys.stdout.buffer.flush()\n"
+	       "    _sys.exit(n)\n");
+	printf("def _printf(fmt, *a):       # %%d %%i %%u %%x %%c %%s %%p, без ширины\n"
+	       "    s = _cstr(fmt)\n"
+	       "    out = []\n"
+	       "    ai = 0\n"
+	       "    i = 0\n"
+	       "    while i < len(s):\n"
+	       "        c = s[i]\n"
+	       "        i += 1\n"
+	       "        if c != '%%':\n"
+	       "            out.append(c)\n"
+	       "            continue\n"
+	       "        if i < len(s) and s[i] == '%%':\n"
+	       "            out.append('%%')\n"
+	       "            i += 1\n"
+	       "            continue\n"
+	       "        while i < len(s) and s[i] in '-+ 0#0123456789.':\n"
+	       "            i += 1\n"
+	       "        spec = s[i] if i < len(s) else ''\n"
+	       "        i += 1\n"
+	       "        v = a[ai] if ai < len(a) else 0\n"
+	       "        ai += 1\n"
+	       "        if spec in 'diu':\n"
+	       "            out.append(str(int(v)))\n"
+	       "        elif spec == 'x':\n"
+	       "            out.append(format(int(v) & 0xffffffffffffffff, 'x'))\n"
+	       "        elif spec == 'c':\n"
+	       "            out.append(chr(int(v) & 0xff))\n"
+	       "        elif spec == 's':\n"
+	       "            out.append(_cstr(int(v)))\n"
+	       "        elif spec == 'p':\n"
+	       "            out.append(hex(int(v)))\n"
+	       "        else:\n"
+	       "            out.append('%%' + spec)\n"
+	       "    _sys.stdout.buffer.write(''.join(out).encode('latin1'))\n");
+	printf("def _mkargv(lst):           # argv в HEAP: массив char*, NULL в конце\n"
+	       "    ptrs = []\n"
+	       "    for s in reversed(lst):\n"
+	       "        b = s.encode('utf-8') + b'\\0'\n"
+	       "        a = _alloc(len(b))\n"
+	       "        HEAP[a:a+len(b)] = b\n"
+	       "        ptrs.append(a)\n"
+	       "    ptrs.reverse()\n"
+	       "    a = _alloc((len(ptrs) + 1) * 8)\n"
+	       "    for i in range(len(ptrs)):\n"
+	       "        _st8(HEAP, a + i * 8, ptrs[i])\n"
+	       "    _st8(HEAP, a + len(ptrs) * 8, 0)\n"
+	       "    return len(ptrs), a\n");
+}
+
+int main(int argc, char **argv)
+{
+	FILE *f;
+	static char buf[MAXLINE];
+	char fname[256] = "";
+	int retlbl = -1;
+	int have_main = 0;
+	int i, start;
+	if (argc < 2) {
+		fprintf(stderr, "usage: cc2.python <ir-file>\n");
+		return 1;
+	}
+	f = fopen(argv[1], "r");
+	if (!f) { perror(argv[1]); return 1; }
+	while (fgets(buf, sizeof(buf), f)) {
+		if (nlines < MAXNODE) lines[nlines++] = strdup(buf);
+		else { fprintf(stderr, "cc2.python: IR too big\n"); return 1; }
+	}
+	fclose(f);
+
+	/* статика: ширины доступа из кода, затем адреса */
+	for (i = 0; i < nlines; i++) {
+		char nm[256];
+		if (lines[i][0] == '"')
+			note_access(lines[i]);
+		else if (lines[i][0] == '!' && ndeffn < MAXFN &&
+		    sscanf(lines[i] + 2, "%*d %*d %*d %*d %*d %255s", nm) == 1)
+			snprintf(deffn[ndeffn++], sizeof deffn[0], "%s", nm);
+	}
+	measure_statics();
+
+	emit_runtime();
+
+	/* собрать элементы: метки и деревья-операторы */
+	for (i = 0; i < nlines; i++) {
+		char *ln = lines[i];
+		if (ln[0] == '!') {
+			if (sscanf(ln + 2, "%*d %*d %*d %*d %*d %255s", fname) != 1)
+				fname[0] = 0;
+			nitems = 0;
+			np = 0;
+			npool = 0;      /* узлы живут только внутри функции */
+			retlbl = -1;
+			continue;
+		}
+		if (ln[0] == '^') {
+			items[nitems].kind = 1;
+			items[nitems].label = atoi(ln + 1);
+			items[nitems].n = NULL;
+			nitems++;
+			continue;
+		}
+		if (ln[0] == '"') {
+			curline2 = i;
+			items[nitems].kind = 0;
+			items[nitems].label = 0;
+			items[nitems].n = parse_node();
+			nitems++;
+			i = curline2 - 1;
+			continue;
+		}
+		if (ln[0] == '%') {
+			int autos, lbl, tmpnum, lblnum, psize = 0, k;
+			char nm[256] = "";
+			if (sscanf(ln + 1, "%d %d %d %d %255s",
+			           &autos, &lbl, &tmpnum, &lblnum, nm) >= 2)
+				retlbl = lbl;
+			/* параметры: смещения и ширины -- из обращений в теле */
+			np = 0;
+			for (k = 0; k < nitems; k++)
+				if (items[k].kind == 0)
+					scanparams(items[k].n);
+			{
+				int end = 4;
+				for (k = 0; k < np; k++) {
+					int e = poff[k] + ((pw[k] + 3) & ~3);
+					/* дыра = неиспользованный параметр перед
+					 * использованным: сопоставить нельзя */
+					if (poff[k] > end && poff[k] > ((end + 7) & ~7)) {
+						fprintf(stderr, "cc2.python: cannot map "
+						    "parameters (unused parameter "
+						    "before a used one)\n");
+						return 1;
+					}
+					end = e;
+					if (e > psize)
+						psize = e;
+				}
+				psize = (psize + 7) & ~7;
+			}
+			/* выдать функцию */
+			printf("\ndef %s(", fname[0] ? fname : nm);
+			if (np)
+				printf("*_a");
+			printf("):\n");
+			printf("    global SP\n");
+			/* кадр в сырой памяти: локалы ниже fb, параметры выше */
+			printf("    fb = SP + %d\n", autos);
+			if (psize)
+				printf("    SP = fb + %d\n", psize);
+			else
+				printf("    SP = fb\n");
+			printf("    _reserve(SP)\n");
+			printf("    t0 = 0\n    a0 = 0\n");
+			if (np)
+				printf("    _m = dict(_a)\n");
+			for (k = 0; k < np; k++) {
+				printf("    ");
+				emit_param_store(poff[k], pty[k]);
+				printf("\n");
+			}
+			printf("    pc = %d\n", nitems > 0 && items[0].kind == 1 ?
+			       items[0].label : 0);
+			printf("    while True:\n");
+			for (start = 0; start < nitems; ) {
+				int lab, j, next;
+				Node *lastgoto = NULL;
+				if (items[start].kind != 1) { start++; continue; }
+				lab = items[start].label;
+				next = -1;
+				for (j = start + 1; j < nitems; j++)
+					if (items[j].kind == 1) { next = items[j].label; break; }
+				printf("        if pc == %d:\n", lab);
+				if (lab == retlbl) {
+					/* хвост возврата: r0 = <значение>, затем выход */
+					for (j = start + 1;
+					     j < nitems && items[j].kind == 0; j++)
+						emit_stmt(items[j].n);
+					printf("            SP = fb - %d\n", autos);
+					printf("            return a0\n");
+				} else {
+					for (j = start + 1;
+					     j < nitems && items[j].kind == 0; j++) {
+						Node *n = items[j].n;
+						if (n && n->op == 54) {
+							lastgoto = n;
+							break;
+						}
+						emit_stmt(n);
+					}
+					if (lastgoto)
+						emit_stmt(lastgoto);
+					else if (j > start && j < nitems && items[j].kind == 1)
+						next = items[j].label;
+					if (next < 0)
+						next = retlbl;
+					printf("            pc = %d\n", next);
+					printf("            continue\n");
+				}
+				{
+					int oldstart = start;
+					start = j;
+					if (j == oldstart) break; /* нет прогресса */
+				}
+			}
+			if (fname[0] && strcmp(fname, "_main") == 0) {
+				int k;
+				have_main = 1;
+				main_pn = np < 8 ? np : 8;
+				for (k = 0; k < main_pn; k++)
+					main_poff[k] = poff[k];
+			}
+			fname[0] = 0;
+			continue;
+		}
+	}
+	printf("\n# --- статика ---\n");
+	printf("SP = %lld\n", (static_end + 63) & ~63LL);
+	printf("HP = SP + (1 << 22)\n");
+	printf("_reserve(%lld)\n", static_end + 1);
+	emit_statics();
+	if (have_main) {
+		/* как у C: код возврата main, без лишнего вывода в stdout */
+		printf("\nif __name__ == \"__main__\":\n");
+		if (main_pn) {
+			int k;
+			printf("    _argc, _argvp = _mkargv(_sys.argv)\n");
+			printf("    _r = _main(");
+			for (k = 0; k < main_pn; k++)
+				printf("%s(%d, %s)", k ? ", " : "", main_poff[k],
+				    k == 0 ? "_argc" : k == 1 ? "_argvp" : "0");
+			printf(")\n");
+		} else {
+			printf("    _r = _main()\n");
+		}
+		printf("    if _os.environ.get('PCC_ECHO_RESULT'):\n");
+		printf("        print(_r, file=_sys.stderr)\n");
+		printf("    _sys.exit(_r & 0xffffffff)\n");
+	}
+	return 0;
+}

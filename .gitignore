@@ -22,3 +22,8 @@ cc/cxxcom/external.h
 cc/cxxcom/mkext
 cc/cxxcom/cxxcom
 cc/cxxcom/scan.c
+
+# сборка под Windows
+*.exe
+*.dll
+*.pdb

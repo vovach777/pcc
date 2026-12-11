@@ -485,6 +485,7 @@ int pr_ckproto(int usym, int udef, int old);
 void pr_callchk(struct symtab *sp, P1ND *f, P1ND *a);
 void pr_oldstyle(struct symtab **as, int nparams);
 int pr_hasell(int);
+char *fcon_text(struct softfloat *);
 struct tdef *intdef(struct tdef *, TWORD);
 struct tdef *intdefq(TWORD);
 void incref(struct tdef *d, struct tdef *s);
@@ -738,8 +739,9 @@ void dwarf_end(void);
 #define KEEPLOGOPVALUE(p)	0
 #endif
 
-/* Generate a bitmask from a given type size */
-#define SZMASK(y) ((((1LL << ((y)-1))-1) << 1) | 1)
+/* Generate a bitmask from a given type size.
+ * A width of 64 bits or more covers the whole CONSZ; shifting by it is UB. */
+#define SZMASK(y) ((y) >= 64 ? ~0LL : ((((1LL << ((y)-1))-1) << 1) | 1))
 
 /*
  * finction specifiers.

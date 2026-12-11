@@ -829,7 +829,7 @@ concast(P1ND *p, TWORD t)
 //printf("concast till %d\n", t);
 //p1fwalk(p, eprint, 0);
 
-#define	TYPMSK(y) ((((1LL << (y-1))-1) << 1) | 1)
+#define	TYPMSK(y) ((y) >= 64 ? ~0LL : ((((1LL << (y-1))-1) << 1) | 1))
 	if (p->n_op == ICON) {
 		val = glval(p);
 
@@ -1067,9 +1067,9 @@ valcast(CONSZ v, TWORD t)
 	if (t >= LONGLONG)
 		return v; /* already largest */
 
-#define M(x)	((((1ULL << ((x)-1)) - 1) << 1) + 1)
+#define M(x)	((x) >= 64 ? ~0ULL : ((((1ULL << ((x)-1)) - 1) << 1) + 1))
 #define	NOTM(x)	(~M(x))
-#define	SBIT(x)	(1ULL << ((x)-1))
+#define	SBIT(x)	((x) >= 64 ? 0ULL : (1ULL << ((x)-1)))
 
 	sz = (int)tsize(t, NULL, NULL);
 	r = v & M(sz);
@@ -2771,6 +2771,9 @@ ecomp(P1ND *p)
 
 
 #ifdef PASS1
+/* p2print works on pass2 NODE, not on P1ND. */
+#undef n_type
+#undef n_qual
 /* 
  * Print out full tree.
  * Nodes are already converted to pass2 style.

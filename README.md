@@ -1,141 +1,221 @@
-# Portable C Compiler
+# pcc с целью `python`
 
-This repository contains **pcc**, the Portable C Compiler: a small and
-fast C compiler with a portable machine-independent middle layer and
-many machine-dependent back ends.
+pcc (Portable C Compiler) с добавленной целью `python`: фронтенд pcc
+разбирает C, промежуточный текст (`cc0`) переводит в Python генератор
+`cc2/cc2.python.exe`. Программа исполняется `python program.py`.
 
-PCC descends from the original PCC by S.C. Johnson, which was the C
-compiler shipped with early Unix systems. PCC became famous because it
-was compact, understandable, and easy to retarget.
+## Цепочка
 
-This tree is not, however, an old compiler preserved in amber. It has
-been modernized over time with support for much more modern C
-standards, Autoconf build machinery, many more targets, a rewritten
-preprocessor, GCC compatibility hooks, newer ABI handling, and years
-of fixes.
-
-## What Is In This Tree
-
-The repository is organized around the traditional PCC split between a
-C front end, machine-independent compiler support, and target-specific
-back ends:
-
-- `cc/cc` - compiler driver installed as `pcc`, `pcpp`, and `p++`
-- `cc/cpp` - C preprocessor
-- `cc/ccom` - C compiler front end and first-pass code generation
-- `cc/cxxcom` - C++ front-end sources
-- `mip` - machine-independent pass 2 support, instruction matching,
-  register allocation, and optimizer code
-- `arch` - target back ends, including amd64, i386, i86, aarch64, arm,
-  m68k, mips, mips64, powerpc, riscv, sparc64, vax, pdp10, pdp11,
-  pdp7, nova, hppa, and m16c
-- `os` - target operating-system configuration headers
-- `common` - shared compatibility, Unicode, string-to-floating-point,
-  and soft-float support
-- `f77` - historical Fortran driver and front-end sources; present in
-  the distribution tree but not built by the top-level `all` target
-
-The configured operating-system targets include the major modern POSIX
-operating systems, such as macOS, the BSD family, Linux, Android, and
-several bare or older-system target combinations.
-
-## Building
-
-The checked-in `configure` script is generated, so a normal build does
-not require Autoconf.
-
-```sh
-./configure
-make
+```
+t.c → cc0 (ccom, PASS1) → IR-текст → cc2.python.exe → t.py → python t.py
 ```
 
-For a native install:
-
 ```sh
-./configure --prefix=/usr/local --enable-native
-make
-make install
+cc/ccom/python-unknown-linux-cc0.exe t.c case.ir
+./cc2.python.exe case.ir > case.py
+python case.py
 ```
 
-For a cross compiler, pass a target triplet:
+## Целые типы: модель (знак, N)
+
+**Регистр (ALU)**
+* значение — Python `int` без ограничения ширины: bigint;
+* знаковый: арифметика не заворачивается вообще; `__builtin_clz` в pcc
+  проверяет старший бит явно -- сдвиг у нас не заворачивается в знак;
+* беззнаковый: тоже bigint, но с **ленивой маской**: `& (2^N-1)` ставится
+  только в точках наблюдения — `>>`, `/`, `%`, сравнения, ветвление,
+  запись/приведение к типу. `N` берётся из типа самой операции (32 для
+  `unsigned`, 128 для `unsigned long long`, ...), а не из глобального
+  предела: маска коммутирует с `+ - * & | ^ <<`, поэтому её можно
+  откладывать (см. otcc_py-style lazy masking).
+
+**Память** — сырые байты, и каждый тип занимает целое число байт:
+
+| C-тип | знак | N хранения | байт |
+|---|---|---|---|
+| `char` | s | 8 | 1 |
+| `unsigned char` | u | 8 | 1 |
+| `short` | s | 16 | 2 |
+| `unsigned short` | u | 16 | 2 |
+| `int` | s | 32 | 4 |
+| `long` | s | 64 | 8 |
+| `long long` | s | 128 | 16 |
+| `unsigned` (`int`/`long`/`long long`) | u | 32 / 64 / 128 | 4 / 8 / 16 |
+| `float` | — | 32 (IEEE) | 4 |
+| `double` | — | 64 (IEEE) | 8 |
+
+**Значение заворачивается только при записи в память или приведении к
+типу**: `st(a, v, n, N)` маскирует v до N бит и кладёт little-endian;
+загрузка расширяет знак от бита N-1 (`ldS`) или нулями (`ld`).
+Между операциями значение живёт без ограничения ширины.
+
+Следствия:
+* `int a=1000000, b=1000000; a*b` — полное произведение 10^12;
+  `a=a*b` заворачивает его до 32 бит только при записи обратно в `a`;
+* `long p = a*b` сохраняет полное произведение (расширяющее приведение
+  знакового к знаковому — тождество в регистре);
+* `(int)p` усекает явно: `W(p, 32)`;
+* `-7/2` = -3, `-7%2` = -1 (как в C, а не Python).
+
+N-типы из stdint.h возможны ровно те, что даёт ABI:
+`int8_t/16/32/64/128_t` = `char/short/int/long/long long`,
+`uint8_t/16/32/64_t` = `unsigned char/short/int/long`,
+`uint128_t`-подобное — `unsigned long long`.
+
+Ограничение: **фронтенд pcc считает константы в CONSZ (64 бита)**
+(`trees.c: conval`), поэтому компилятор свёрнутое константное выражение
+ограничено 64 битами. Bigint существует в рантайме (ALU), а не в
+константной свёртке.
+
+## Функции и вызовы
+
+Каждая C-функция становится Python-функцией. Параметры в кадре вызываемого
+лежат выше `fb` (`fb+4`, `fb+8`, ... -- смещения pcc из тела функции), локалы
+ниже (`fb-off`). Вызов передаёт каждый аргумент парой `(смещение, значение)`:
+смещение считает вызывающий по типам аргументов и таблице выравнивания из
+`macdefs.h`, а вызываемый раскладывает их в свои слоты через `_m = dict(_a)`.
+Так порядок параметров не зависит от того, какие из них реально
+используются в теле (иначе неиспользуемый параметр перед используемым давал
+бы тихо неверное значение). Прототип, forward declaration, взаимная
+рекурсия и массивы в параметрах работают; возвращаемое значение -- `t0`.
+
+## Статические данные и libc
+
+Статика (глобалы, массивы, строковые литералы, float-константы) живёт в низу
+`HEAP` по фиксированным адресам; `NAME` -- объект по адресу (загрузка/запись),
+`ICON` с именем -- сам адрес. Данные IR разбираются: `*`-значения,
+`.byte`-строки, `.comm`-размеры, `@f/@d/@x` float-константы.
+
+Внешние функции (`_printf`, `_malloc`, `_getchar`, ...) вызываются обычными
+значениями и реализованы на Python: `malloc/calloc/free`, `memcpy/memset`,
+`printf` (без ширины), `putchar/getchar`, `exit`, `atoi`. `main` получает
+настоящие argc/argv в куче, а её возврат становится кодом выхода процесса
+(значение печатается только при `PCC_ECHO_RESULT=1` -- для тестов).
+
+## Указатели
+
+Адрес -- целое число, индекс в `HEAP` (одна куча). `&x` -- это просто
+`fb-off`, `*p` -- типизированная загрузка/запись по адресу
+(`_lds4(HEAP, p)[0]`, `_st4(HEAP, p, v)`), `p[i]`, `p+1`, `q-p`, сравнения --
+обычная арифметика (масштабирование делает фронтенд pcc). Указатель
+занимает SZPOINT = 64 бита (8 байт) хранения.
+
+Поддержаны указатели на локальные переменные и массивы (`int *p=&x`,
+`int a[N]; int *p=a`). Строковые литералы и адреса глобалов -- статические
+данные: это пока ошибка генератора, а не тихая неверность.
+
+`mmap.mmap(-1, size)` не понадобился: `bytearray` растёт через `extend`,
+а адреса -- индексы, поэтому рост кучи не сдвигает ни один адрес.
+
+## Дробные типы: float и double
+
+* `double` и `long double` — нативный Python `float` (это и есть IEEE binary64);
+* `float` (C, 32 бита) — `numpy.float32`: каждая операция округляет до 32 бит
+  (`fadd/fsub/fmul/fdiv`), как настоящий C float. Отсюда `float a=16777216.0f;
+  a=a+1` остаётся 16777216, а `double` — нет.
+
+Память: `_ldf/_stf` (4 байта, `<f`) и `_ldd/_std` (8 байт, `<d`), через
+предкомпилированные `Struct`. Несколько `float`/`double` параметров работают:
+в `arch/python/local.c` был унаследованный от pdp11 `#define sap sss`, который
+перехватывал поле `sap` у `struct symtab`, и `FCON` в аргументах падал.
+
+Константы: фронтенд кладёт float-константы в статическую память под меткой
+`L###`. Лексер запоминает исходное написание литерала, и IR получает строку
+`@f 1.5f` / `@d 2.25`; для свёрнутых pcc значений (`a+1`) написание теряется,
+тогда в IR идут сырые слова scon (`@x`), которые генератор декодирует
+(`_dec`: знак, 8-битная экспонента со смещением 128, мантисса 24/56 бит).
+
+Приведения: `float↔double` (округление только в сторону float),
+`int→float` (беззнаковое сначала маскируется к N), `float→int`
+(усечение к нулю, затем `W/U`).
+
+## Память: одна куча
+
+`HEAP` — один `bytearray` на всю программу: кадры, глобалы, `malloc`.
+Адрес = индекс; куча растёт `HEAP.extend(...)` (memoryview не
+используется, поэтому рост ничем не блокируется).
+
+* кадр: `fb = SP + autos; SP = fb`, на выходе `SP = fb - autos` —
+  каждый вызов получает свой диапазон байт, рекурсия не ломается;
+* `malloc`: bump-аллокатор `_alloc(n)` от `HP`; `free` — no-op, память
+  держит GC (осознанное отклонение от C: use-after-free не ловится);
+* доступ по байтовому адресу — предкомпилированные `Struct('<i')` и
+  bound-методы `pack_into/unpack_from`, без memoryview-вьюшек. По бенчу
+  это ~= `mv[p>>2]` и кратно быстрее `to_bytes`/`int.from_bytes`
+  (запись i32 7.44 мс против 28.75, чтение 11.50 против 23.78);
+* ширина 16 байт (`long long`/`unsigned long long`, 128 бит) — два
+  64-битных слова;
+* тип задаёт декодирование: знак расширяется от бита N-1, беззнаковое —
+  нулями; заворот по маске N происходит при записи.
+
+Арифметика идёт на декодированных Python int: память байтовая,
+регистры значений.
+
+## Генератор `cc2/cc2.python.c`
+
+* Читает IR pcc: узлы `"` (дерево, дети на следующих строках), метки `^`,
+  пролог `!`, эпилог `%`.
+* Память: `UMUL(MINUS(REG r5, ICON off))` → `ld/ldS/st` по адресу `fb-off`;
+  TEMP/REG → `tN/aN`; глобалы → `g[name]`.
+* Арифметика: знаковая — обычные операторы Python; беззнаковая —
+  маска `U(x,N)` — только в точках наблюдения; `/` и `%` знаковых —
+  `tdiv/tmod` (усечение к нулю).
+* Управление: IR линейный с метками → сегменты `if pc == <label>:`
+  внутри `while True:`; `CBRANCH` = `if cond: pc = target` (ветвит по
+  ИСТИНЕ); `GOTO` = `pc = target`. Покрывает произвольные переходы и циклы.
+* Эпилог: `return t0`.
+
+## Сборка
 
 ```sh
-./configure --target=vax-dec-bsd --prefix=/usr/local
-make
-make install
+# сам pcc (cc0) и генератор
+make -j4                          # собрать всё дерево pcc
+make python-backend               # cc2.python.exe
+
+# тесты
+make check                        # = python verify.py
 ```
 
-Useful configuration options include:
+Требования: bison/flex (winflexbison), gcc для сборки pcc и генератора,
+numpy для запуска сгенерированных программ с `float`.
 
-- `--target=<triplet>` - select the target CPU/OS/ABI
-- `--enable-native` - build as a native compiler even when the target
-  alias would otherwise make it look like a cross compiler
-- `--enable-twopass` - build separate first and second compiler passes
-- `--disable-gcc-compat` - turn off GCC-compatibility code paths
-- `--enable-tls` - enable thread-local storage support when the target
-  supports it
-- `--with-incdir=<path>` and `--with-libdir=<path>` - set default
-  system include and library search paths
-- `--with-assembler=<path>` and `--with-linker=<path>` - set the
-  assembler and linker used by the driver
-- `--enable-multiarch=yes|no|auto|<triplet>` - control Linux multiarch
-  path handling
+## Тесты (`python verify.py`)
 
-Build tools normally needed are a C compiler, `make`, `yacc`/`byacc`
-or compatible, and `lex`/`flex`.  Regenerating `configure`
-additionally requires Autoconf.
+Два набора:
 
-The preprocessor has a small test target:
+1. **Сверка с gcc** (31 программа, где нет UB):
+   int/long/long long/unsigned арифметика, деление/остаток, сдвиги,
+   битовые, сравнения, if/else, циклы while, char/short с promotion,
+   float/double: арифметика, округление float32, смешанные выражения,
+   sizeof.
+   Сравнивается exit-код gcc (mod 256) и результат программы (mod 256).
+2. **Модель** (21 программа, где gcc не эталон): ожидаемое значение
+   вычисляет спецификация `W(x, N)`/`U(x, N)` в самом харнессе.
+   bigint-умножение, заворот при записи int/long/long long, явные
+   приведения, unsigned (32 и 128 бит, ленивая маска, сравнение со
+   знаковым), усекающее деление/остаток, `sizeof`.
 
-```sh
-make -C cc/cpp test
+```
+----
+pass=86 fail=0
 ```
 
-Run it after configuring and building; the test target uses the
-ngenerated Makefiles and the freshly built preprocessor.
+## Двухпроходная сборка pcc
 
-## How This Differs From The Historic PCC
+`CF0=-DPASS1 -DTWOPASS` в `cc/ccom/Makefile`. Два патча нужны:
+1. `trees.c`: перед `p2print` нужны `#undef n_type/#undef n_qual`
+   (там pass2-шный `NODE`, а не `P1ND`).
+2. `TWOPASS` убирает вызовы `e2print` из `inline.c` (иначе undefined
+   reference).
 
-The original PCC was valued for being compact and retargetable, but it
-was a compiler for a much smaller C and Unix world.  The current PCC
-project is a long-running effort to keep that model while updating the
-compiler for newer systems and ABIs.
+Бинари: `python-unknown-linux-cc0.exe` (PASS1, пишет IR-текст),
+`python-unknown-linux-cc1.exe` (PASS2).
 
-Notable changes versus the original PCC include:
+## Не поддержано
 
-- **Autoconf and cross-build support.**  The build system understands
-  host and target triples, native versus cross builds, alternate
-  assemblers/linkers, sysroot-style paths, and Linux multiarch include
-  directories.
-- **Many more back ends.**  Alongside traditional targets such as VAX
-  PDP-11 and PDP-10, this tree contains support for many new targets
-  such as amd64, i386, ARM, AArch64, MIPS, MIPS64, PowerPC, SPARC64,
-  and RISC-V.
-- **Modernized driver behavior.**  The driver accepts many familiar
-  Unix/GCC options, handles `.c`, `.i`, `.s`, `.S`, and object inputs,
-  and installs `pcc`, `pcpp`, and `p++` front ends.
-- **A substantially rewritten preprocessor.** The preprocessor has
-  been dramatically modernized.
-- **C99 and GNU compatibility work.**  The compiler has C99-oriented
-  parsing and type handling, GNU statement-expression support,
-  selected attributes and builtins, `__GNUC__` compatibility
-  definitions when enabled, GCC-style inline assembly work, stack
-  protector hooks, and many libc-facing builtin stubs.
-- **Better aggregate and ABI handling.**  Improved structures, unions,
-  bit-fields, arrays, function prototypes, hidden structure return
-  arguments, register arguments, stack arguments, varargs, and ABI
-  classification correct across targets.
-- **Floating-point and complex improvements.**  The tree includes
-  soft-float support, long double handling, `__float128`-related
-  compatibility work, complex type fixes, IEEE64 long double options,
-  and newer builtin support such as `__builtin_isinf_sign`.
-- **Reworked internals.**  The pass 1 type model, prototype storage,
-  argument handling, instruction needs, shape matching, liveness
-  analysis, and register allocation have all been refactored over the
-  years.
-
-## Licensing
-
-The sources are available under a mix of permissive BSD and ISC style
-licenses. See `LICENSE.md` for an aggregate audit and the main license
-texts.  Individual file headers remain authoritative.
+| | |
+|---|---|
+| косвенные вызовы | вызов через указатель на функцию |
+| double | IR FCON есть, эмиттера нет |
+| строки/инициализаторы | нет |
+| switch | pc-диспетчер покрывает, но не проверено |

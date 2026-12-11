@@ -27,6 +27,21 @@
 #include "config.h"
 #include "cpp.h"
 
+static ssize_t
+pcc_getline(char **buf, size_t *cap, FILE *fp)
+{
+    size_t n = 0; int c;
+    if (*buf == NULL || *cap == 0) { *cap = 256; *buf = malloc(*cap); }
+    while ((c = fgetc(fp)) != EOF) {
+        if (n + 1 >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
+        (*buf)[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    if (n == 0 && c == EOF) return -1;
+    (*buf)[n] = 0;
+    return (ssize_t)n;
+}
+
 struct rdline *
 templine(struct rdline *rdp)
 {
@@ -35,7 +50,7 @@ templine(struct rdline *rdp)
 	if ((rdp->line = fgetln(rdp->fp, (size_t *)&rdp->len)) == NULL)
 		return NULL;	/* end-of-file */
 #else
-	if ((rdp->len = getline(&rdp->line, &rdp->alen, rdp->fp)) == -1)
+	if ((rdp->len = pcc_getline(&rdp->line, &rdp->alen, rdp->fp)) == -1)
 		return NULL;
 #endif
 	if (rdp->line[rdp->len-1] != '\n')

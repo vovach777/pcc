@@ -351,11 +351,43 @@ endtyp(char *s)
 	return tw;
 }
 
+/*
+ * Исходное написание float-констант.
+ *
+ * Внутренний формат softfloat зависит от цели, а генератору нужно точное
+ * значение. Поэтому лексер запоминает текст литерала, а ninval() находит
+ * его по битам значения. Если значение получено свёрткой (написания нет),
+ * ninval() печатает маркер @x -- генератор обязан упасть, а не соврать.
+ */
+struct fcontext { struct softfloat v; char *text; };
+static struct fcontext fcons[512];
+static int nfcons;
+
+char *
+fcon_text(struct softfloat *p)
+{
+	int i, k, nw = (SZLDOUBLE + 31) / 32;
+
+	for (i = 0; i < nfcons; i++) {
+		for (k = 0; k < nw; k++)
+			if (fcons[i].v.fp[k] != p->fp[k])
+				break;
+		if (k == nw)
+			return fcons[i].text;
+	}
+	return NULL;
+}
+
 void
 floatcon(char *s)
 {
 	yylval.flt.t = ctype(endtyp(s));
 	strtosf(&yylval.flt.sf, s, yylval.flt.t);
+	if (nfcons < 512) {
+		fcons[nfcons].v = yylval.flt.sf;
+		fcons[nfcons].text = strdup(s);
+		nfcons++;
+	}
 }
 
 void
