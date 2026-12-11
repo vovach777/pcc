@@ -140,6 +140,8 @@ MODEL_CASES = [
      int(U(2**62, N_UNS) < 2)),
     ("lazy-neg-uns", "unsigned a=0;a=a-1;return a>>31;",
      int(U(-1, N_UNS) >> 31)),
+    # unsigned long long -- 128 бит: 2^128-1 шире float -> inf (у gcc 64 бита, не эталон)
+    ("ull-to-float-inf", "unsigned long long u=0;u=u-1;float f=u;return f>3.0e38f;", 1),
     # возврат -- приведение к типу функции "как при присваивании"
     ("ret-wrap-call", "return f(50000)<0;} int f(int a){return a*a;", int(W(50000**2, N_INT) < 0)),
     ("ll-ptr", "long long v=1;long long *p=&v;*p=*p<<100;return *p>0;", 1),

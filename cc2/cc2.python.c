@@ -1383,7 +1383,7 @@ static void emit_runtime(void)
 	printf("_sys.setrecursionlimit(100000)   # глубокая рекурсия C-функций\n");
 	printf("import mmap as _mmap\n");
 	printf("from math import inf as _inf, nan as _nan, copysign as _copysign\n");
-	printf("from struct import Struct\n");
+	printf("from struct import Struct, error as _StructError\n");
 	/* куча -- анонимный mmap: нули ленивые, как BSS у настоящей
 	 * программы; в RSS только тронутые страницы. bytearray(n) обнуляет
 	 * всё сразу, а extend(bytearray(d)) ещё и держит вторую копию. */
@@ -1435,7 +1435,7 @@ static void emit_runtime(void)
 	       "def f32(x):                  # C float: 32 бита\n"
 	       "    try:\n"
 	       "        return _f32u(_f32p(x))[0]\n"
-	       "    except OverflowError:\n"
+	       "    except (OverflowError, _StructError):   # int шире float -- struct.error\n"
 	       "        return _inf if x > 0 else -_inf\n");
 	printf("def fadd(a, b): return f32(a + b)\n");
 	printf("def fsub(a, b): return f32(a - b)\n");
