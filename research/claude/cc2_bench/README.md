@@ -9,7 +9,13 @@
 Сборка программы: `cpp -I arch/python/include x.c > x.i`,
 `cc/ccom/python-unknown-linux-cc0 x.i x.ir`, `./cc2.python.exe x.ir > x.py`.
 
-| | master a352f85 | локалы в переменных |
-|---|---|---|
-| fib_loop, `_main()` | 0.26 с | 0.084 с |
-| self-host (cc2 на своём IR) | 4.0 с | 2.7 с |
+| | master a352f85 | локалы в переменных | + mmap-куча, float без numpy |
+|---|---|---|---|
+| fib_loop, `_main()` | 0.26 с | 0.084 с | 0.083 с |
+| fib_loop, весь запуск | 0.34 с | 0.20 с | 0.10 с |
+| пустая программа | 0.13 с | 0.13 с | 0.02 с |
+| self-host, время | 2.9-4.0 с | 2.7 с | 1.5 с |
+| self-host, пик RSS (VmHWM) | 1.04 ГиБ | | 55 МиБ |
+
+`rss.py <аргумент> prog.py ...` -- время и VmHWM процесса (maxrss
+наследуется от запускающего, ему верить нельзя).

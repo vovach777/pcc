@@ -89,6 +89,11 @@ CASES = [
     ("arr-and-scalars", "int g(int *p){return *p;} int main(void){int a=1;int arr[4];int b=2;int c;arr[a&3]=5;c=g(&b);arr[1]=arr[1]+7;return a+arr[1]+c;}"),
     ("call-unused-ll", "int f(int u,long long v,char c,int x){return x+c;} int main(void){return f(1,2,3,40);}"),
     ("uchar-short-local", "int main(void){unsigned char uc=250;short sh=32000;uc+=10;sh+=1000;return uc+(sh&255);}"),
+    ("float-div0", "int main(void){float z=0.0f;float one=1.0f;float x=one/z;float n=z/z;return (x>1e30f)*10+(n!=n)+(-one/z<-1e30f)*100;}"),
+    ("double-div0", "int main(void){double z=0.0;double x=1.0/z;return (x>1e300)+((0.0/z)!=(0.0/z))*2;}"),
+    ("float-overflow", "int main(void){float b=3.0e38f;float x=b*10.0f;return x>b;}"),
+    ("uns-cmp-lazy", "int main(void){unsigned a=0;return ((a-1)>5u)+((a-1)/2>5u)*2;}"),
+    ("malloc-free-loop", "void *malloc(unsigned long n);void free(void *p);void *realloc(void *p,unsigned long n);int main(void){int i,s=0;int *p;for(i=0;i<20000;i++){p=malloc(64);p[0]=i;s+=p[0]&1;free(p);}p=malloc(8);p[0]=5;p=realloc(p,4000);p[999]=7;return (s==10000)+p[0]*10+p[999]*100;}"),
     ("fnv-hash", "unsigned h(char *s){unsigned x=2166136261u;while(*s){x^=(unsigned char)*s++;x*=16777619u;}return x;} int main(void){return h(\"hello\")%251;}"),
 ]
 
