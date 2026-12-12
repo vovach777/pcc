@@ -473,7 +473,7 @@ defzero(struct symtab *sp)
 			printf("%s:", n);
 		else
 			printf(LABFMT ":", sp->soffset);
-		printf("	.=.+%o\n", off);
+		printf("	.=.+%d\n", off);	/* десятично: cc2.python читает %lld */
 		lastloc = -1;
 		return;
 	}
