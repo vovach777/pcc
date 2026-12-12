@@ -1288,7 +1288,9 @@ static void emit_expr(Node *n, int ty)
 		 * беззнаковое -- без маски) */
 		if (is_compare(n->op) && n->l)
 			ty = n->l->ty;
-		uns = is_unsigned(ty);
+		/* ULE..UGT (31..34) -- беззнаковое сравнение, даже если фронтенд
+		 * сузил операнды до знакового типа (int < 1UL -> UGE на int) */
+		uns = is_unsigned(ty) || (n->op >= 31 && n->op <= 34);
 		nb = tybits(ty);
 		if (strcmp(op, "?") == 0) { emit_expr(n->l, ty); return; }
 		/* float (32 бита) -- через struct (f32); double -- нативный float Python */

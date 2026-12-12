@@ -95,6 +95,7 @@ CASES = [
     ("uns-cmp-lazy", "int main(void){unsigned a=0;return ((a-1)>5u)+((a-1)/2>5u)*2;}"),
     ("malloc-free-loop", "void *malloc(unsigned long n);void free(void *p);void *realloc(void *p,unsigned long n);int main(void){int i,s=0;int *p;for(i=0;i<20000;i++){p=malloc(64);p[0]=i;s+=p[0]&1;free(p);}p=malloc(8);p[0]=5;p=realloc(p,4000);p[999]=7;return (s==10000)+p[0]*10+p[999]*100;}"),
     ("ull-to-float", "int main(void){unsigned long long u=0;u=u-1;float f=u;return (f>1e19f)+(f<2e19f)*2;}"),
+    ("int-vs-ulong", "int main(void){int i=0-1;long l=0-1;unsigned u=1;return (i<1UL)+(l<1UL)*2+(i<u)*4+(i<1L)*8+((unsigned long)(i<1UL))*16;}"),
     ("ll-is-64", "int main(void){long long a=1;a=a<<62;unsigned long long b=0;b=b-1;return (sizeof(long long)==8)+(a>0)*2+((b>>63)==1)*4;}"),
     ("compl-and", "int main(void){unsigned b=0x0f0f,c=0x3333,d=0x5555;return (int)(((b&c)|(~b&d))&255);}"),
     ("fnv-hash", "unsigned h(char *s){unsigned x=2166136261u;while(*s){x^=(unsigned char)*s++;x*=16777619u;}return x;} int main(void){return h(\"hello\")%251;}"),
