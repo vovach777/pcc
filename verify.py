@@ -192,6 +192,39 @@ def run_py(name, src, tmp):
     return r.returncode
 
 
+CPP = os.path.join(HERE, "cc", "cpp", "python-unknown-linux-cpp")
+INC = os.path.join(HERE, "arch", "python", "include")
+PROGS = os.path.join(HERE, "tests", "py")
+
+
+def run_prog(path, tmp):
+    """Целая программа с заголовками: cpp -> cc0 -> cc2.python -> python
+    против gcc; сравниваются stdout и код возврата. None -- совпало,
+    иначе строка с причиной."""
+    base = os.path.join(tmp, "prog")
+    r = subprocess.run(["gcc", "-O2", "-w", path, "-o", base + ".exe", "-lm"],
+                       capture_output=True)
+    if r.returncode:
+        return "gcc: " + r.stderr.decode(errors="replace")[:120]
+    g = subprocess.run([base + ".exe"], capture_output=True)
+    with open(base + ".i", "wb") as f:
+        r = subprocess.run([CPP, "-I", INC, path], stdout=f, stderr=subprocess.PIPE)
+    if r.returncode:
+        return "cpp: " + r.stderr.decode(errors="replace")[:120]
+    r = subprocess.run([CC0, base + ".i", base + ".ir"], capture_output=True)
+    if r.returncode:
+        return "cc0: " + r.stderr.decode(errors="replace")[:120]
+    with open(base + ".py", "wb") as f:
+        r = subprocess.run([GEN, base + ".ir"], stdout=f, stderr=subprocess.PIPE)
+    if r.returncode:
+        return "gen: " + r.stderr.decode(errors="replace")[:120]
+    p = subprocess.run([sys.executable, base + ".py"], capture_output=True)
+    if p.stdout != g.stdout or p.returncode != g.returncode:
+        return "py rc=%d gcc rc=%d out %s" % (p.returncode, g.returncode,
+               "same" if p.stdout == g.stdout else "differs: " + p.stdout[:80].decode(errors="replace"))
+    return None
+
+
 def main():
     tmp = tempfile.mkdtemp()
     ok = bad = 0
@@ -228,6 +261,18 @@ def main():
             ok += 1
         else:
             print(f"FAIL {name:<16} py={pv} want={want}")
+            bad += 1
+
+    print("-- программы tests/py/*.c: вывод и код возврата против gcc --")
+    for fn in sorted(os.listdir(PROGS)):
+        if not fn.endswith(".c"):
+            continue
+        why = run_prog(os.path.join(PROGS, fn), tmp)
+        if why is None:
+            print(f"ok   {fn}")
+            ok += 1
+        else:
+            print(f"FAIL {fn}: {why}")
             bad += 1
 
     for junk in ("case.ir", "case.py"):

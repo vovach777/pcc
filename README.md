@@ -60,10 +60,11 @@ python case.py
 * `(int)p` усекает явно: `W(p, 32)`;
 * `-7/2` = -3, `-7%2` = -1 (как в C, а не Python).
 
-N-типы из stdint.h возможны ровно те, что даёт ABI:
-`int8_t/16/32/64/128_t` = `char/short/int/long/long long`,
-`uint8_t/16/32/64_t` = `unsigned char/short/int/long`,
-`uint128_t`-подобное — `unsigned long long`.
+`stdint.h` (`arch/python/include/stdint.h`): `int8_t/16/32/64_t` =
+`signed char/short/int/long`, `uint8_t/16/32/64_t` -- их беззнаковые,
+`intptr_t`/`uintptr_t` = `long`, `intmax_t` = `long long` (128 бит), плюс
+`*_least*`/`*_fast*`, пределы `INTn_MIN/MAX`, `UINTn_MAX`, `SIZE_MAX` и
+макросы `INTn_C`.
 
 Ограничение: **фронтенд pcc считает константы в CONSZ (64 бита)**
 (`trees.c: conval`), поэтому компилятор свёрнутое константное выражение
@@ -104,8 +105,24 @@ N-типы из stdint.h возможны ровно те, что даёт ABI:
 
 Внешние функции (`_printf`, `_malloc`, `_getchar`, ...) вызываются обычными
 значениями и реализованы на Python: `malloc/calloc/free`, `memcpy/memset`,
-`printf`/`fprintf` (без ширины, `stderr` = поток 2), `putchar/getchar`,
-`exit`, `atoi`. Заголовки -- `arch/python/include/` (`cpp -I arch/python/include`). `main` получает
+`printf`/`fprintf`/`sprintf`/`snprintf` (флаги `-+ 0#`, ширина, точность,
+`*`, длины `hh h l ll j z t`, `d i u x X o c s p f e g a %`; `stderr` =
+поток 2), `putchar/getchar`, `exit`, `atoi`, строки `string.h`.
+
+`math.h` (libm): `sin cos tan asin acos atan atan2 sinh cosh tanh exp log
+log10 log2 pow sqrt fabs floor ceil fmod hypot ldexp`, `M_PI`, `M_E`,
+`HUGE_VAL`, `INFINITY`, `NAN` -- обёртки над `math` Питона с семантикой C:
+NaN/inf вместо `ValueError`/`OverflowError` (`sqrt(-1)` -> NaN,
+`log(0)` -> -inf, `exp(1000)` -> inf, `pow(0,-1)` -> inf), `floor`/`ceil`
+возвращают double.
+
+## Указатели на функции
+
+Указатель на функцию -- номер в таблице `_FTAB` (0 = NULL): свои функции
+-- `1..N` в порядке определения, внешние (libc), у которых взяли адрес, --
+следом. `&f`, `f` как значение, таблицы функций в статике -- номер;
+`p(...)` / `(*p)(...)` -- `_FTAB[p](...)`. Сравнение с NULL и между собой --
+обычное сравнение целых. Заголовки -- `arch/python/include/` (`cpp -I arch/python/include`). `main` получает
 настоящие argc/argv в куче, а её возврат становится кодом выхода процесса
 (значение печатается только при `PCC_ECHO_RESULT=1` -- для тестов).
 
@@ -226,7 +243,7 @@ make check                        # = python verify.py
 
 Два набора:
 
-1. **Сверка с gcc** (31 программа, где нет UB):
+1. **Сверка с gcc** (короткие программы, где нет UB):
    int/long/long long/unsigned арифметика, деление/остаток, сдвиги,
    битовые, сравнения, if/else, циклы while, char/short с promotion,
    float/double: арифметика, округление float32, смешанные выражения,
@@ -237,10 +254,14 @@ make check                        # = python verify.py
    bigint-умножение, заворот при записи int/long/long long, явные
    приведения, unsigned (32 и 128 бит, ленивая маска, сравнение со
    знаковым), усекающее деление/остаток, `sizeof`.
+3. **Программы `tests/py/*.c`** с заголовками (`cpp -I arch/python/include`):
+   вывод и код возврата против `gcc -O2 -lm`. `md5_stdint.c` (Rosetta Code
+   на stdint: указатели на функции, union, libm), `printf_fmt.c`,
+   `fnptr.c`, `libm.c`.
 
 ```
 ----
-pass=107 fail=0
+pass=113 fail=0
 ```
 
 ## Двухпроходная сборка pcc
@@ -258,7 +279,6 @@ pass=107 fail=0
 
 | | |
 |---|---|
-| косвенные вызовы | вызов через указатель на функцию |
 | double | IR FCON есть, эмиттера нет |
 | строки/инициализаторы | нет |
 | switch | pc-диспетчер покрывает, но не проверено |

@@ -281,6 +281,32 @@ static int is_defined_fn(const char *name)
 	return 0;
 }
 
+/* Указатель на функцию -- номер в общей таблице _FTAB (0 = NULL):
+ * свои функции -- 1..ndeffn в порядке определения, внешние (libc), у
+ * которых взяли адрес, -- дальше по мере появления. Вызов через
+ * указатель -- _FTAB[p](...). */
+#define MAXEXTFN 64
+static char extfn[MAXEXTFN][64];
+static int nextfn;
+
+static int fn_id(const char *name)
+{
+	int i;
+	for (i = 0; i < ndeffn; i++)
+		if (strcmp(deffn[i], name) == 0)
+			return i + 1;
+	for (i = 0; i < nextfn; i++)
+		if (strcmp(extfn[i], name) == 0)
+			return ndeffn + i + 1;
+	if (nextfn >= MAXEXTFN || strlen(name) >= sizeof extfn[0]) {
+		fprintf(stderr, "cc2.python: too many function pointers\n");
+		exit(1);
+	}
+	snprintf(extfn[nextfn], sizeof extfn[0], "%s", name);
+	nextfn++;
+	return ndeffn + nextfn;
+}
+
 /* параметры main: нужны точке входа для argc/argv */
 static int main_pn;
 static int main_poff[8];
@@ -599,6 +625,10 @@ static void emit_statics(void)
 				int w = d.width ? d.width : acc_width(sobj[cur].name);
 				if (d.sym[0]) {
 					long long t = static_addr(d.sym);
+					/* функция (у неё тоже есть метка) или
+					 * внешнее имя -- номер в _FTAB */
+					if (is_defined_fn(d.sym) || t < 0)
+						t = fn_id(d.sym);
 					printf("_st%d(HEAP, %lld, %lld)\n", w, a, t);
 				} else {
 					printf("_st%d(HEAP, %lld, %lld)\n", w, a,
@@ -1021,13 +1051,20 @@ static void emit_expr(Node *n, int ty)
 	case 41: case 42: {                    /* CALL / UCALL */
 		Node *args[64];
 		int narg = 0, i;
-		if (!n->l || n->l->op != 4 || n->l->name[0] == 0) {
-			fprintf(stderr, "cc2.python: indirect call "
-			    "(function pointer) not supported\n");
-			exit(1);
-		}
 		if (n->op == 41 && n->r)
 			flatten_args(n->r, args, &narg);
+		if (!n->l || n->l->op != 4 || n->l->name[0] == 0) {
+			/* через указатель: номер -> функция по _FTAB */
+			printf("_FTAB[");
+			emit_expr(n->l, n->l ? n->l->ty : ty);
+			printf("](");
+			for (i = 0; i < narg; i++) {
+				if (i) printf(", ");
+				emit_expr(args[i], args[i]->ty);
+			}
+			putchar(')');
+			return;
+		}
 		printf("%s(", n->l->name);
 		if (!is_defined_fn(n->l->name)) {
 			/* внешняя (libc): обычные значения */
@@ -1051,10 +1088,9 @@ static void emit_expr(Node *n, int ty)
 		if (n->name[0] && !isdigit((unsigned char)n->name[0]) &&
 		    n->name[0] != '-') {
 			long long a = static_addr(n->name);
-			if (a < 0) {
-				fprintf(stderr, "cc2.python: unknown symbol '%s'\n",
-				    n->name);
-				exit(1);
+			if (is_defined_fn(n->name) || a < 0) {  /* адрес функции: номер */
+				printf("%d", fn_id(n->name));
+				return;
 			}
 			printf("%lld", a + (long long)n->val);
 			return;
@@ -1532,39 +1568,146 @@ static void emit_runtime(void)
 	printf("def _exit(n):\n"
 	       "    _sys.stdout.buffer.flush()\n"
 	       "    _sys.exit(n)\n");
-	printf("def _fmt(fmt, a):          # %%d %%i %%u %%x %%c %%s %%p, без ширины\n"
+	/* libm: math Питона с семантикой C -- NaN/inf вместо ValueError и
+	 * OverflowError, floor/ceil возвращают double, а не int */
+	printf("import math as _m\n"
+	       "def _m1(f, ovf=None):\n"
+	       "    def g(x):\n"
+	       "        try:\n"
+	       "            return f(x)\n"
+	       "        except ValueError:\n"
+	       "            return _nan\n"
+	       "        except OverflowError:\n"
+	       "            return ovf(x) if ovf else _inf\n"
+	       "    return g\n"
+	       "_sin, _cos, _tan = _m1(_m.sin), _m1(_m.cos), _m1(_m.tan)\n"
+	       "_asin, _acos, _atan = _m1(_m.asin), _m1(_m.acos), _m1(_m.atan)\n"
+	       "_tanh, _exp, _cosh = _m1(_m.tanh), _m1(_m.exp), _m1(_m.cosh)\n"
+	       "_sinh = _m1(_m.sinh, lambda x: _copysign(_inf, x))\n"
+	       "_fabs = _m.fabs\n"
+	       "def _atan2(y, x): return _m.atan2(y, x)\n"
+	       "def _hypot(x, y): return _m.hypot(x, y)\n"
+	       "def _sqrt(x): return _nan if x < 0 or x != x else _m.sqrt(x)\n"
+	       "def _mlog(f):\n"
+	       "    def g(x):\n"
+	       "        if x == 0: return -_inf\n"
+	       "        if x < 0 or x != x: return _nan\n"
+	       "        return f(x)\n"
+	       "    return g\n"
+	       "_log, _log10, _log2 = _mlog(_m.log), _mlog(_m.log10), _mlog(_m.log2)\n"
+	       "def _floor(x): return x if x != x or x in (_inf, -_inf) else float(_m.floor(x))\n"
+	       "def _ceil(x): return x if x != x or x in (_inf, -_inf) else float(_m.ceil(x))\n"
+	       "def _fmod(x, y):\n"
+	       "    try:\n"
+	       "        return _m.fmod(x, y)\n"
+	       "    except ValueError:\n"
+	       "        return _nan\n"
+	       "def _ldexp(x, e):\n"
+	       "    try:\n"
+	       "        return _m.ldexp(x, e)\n"
+	       "    except OverflowError:\n"
+	       "        return _copysign(_inf, x)\n"
+	       "def _pow(x, y):\n"
+	       "    odd = y == int(y) and int(y) %% 2 == 1 if y == y and y not in (_inf, -_inf) else False\n"
+	       "    if x == 0 and y < 0:\n"
+	       "        return _copysign(_inf, x) if odd else _inf\n"
+	       "    try:\n"
+	       "        return _m.pow(x, y)\n"
+	       "    except ValueError:\n"
+	       "        return _nan\n"
+	       "    except OverflowError:\n"
+	       "        return -_inf if x < 0 and odd else _inf\n");
+	printf("def _fmt(fmt, a):          # printf: флаги, ширина, точность, *, hh/h/l/ll/j/z/t\n"
 	       "    s = _cstr(fmt)\n"
 	       "    out = []\n"
 	       "    ai = 0\n"
 	       "    i = 0\n"
-	       "    while i < len(s):\n"
+	       "    n = len(s)\n"
+	       "    while i < n:\n"
 	       "        c = s[i]\n"
 	       "        i += 1\n"
 	       "        if c != '%%':\n"
 	       "            out.append(c)\n"
 	       "            continue\n"
-	       "        if i < len(s) and s[i] == '%%':\n"
+	       "        if i < n and s[i] == '%%':\n"
 	       "            out.append('%%')\n"
 	       "            i += 1\n"
 	       "            continue\n"
-	       "        while i < len(s) and s[i] in '-+ 0#0123456789.':\n"
+	       "        fl = ''\n"
+	       "        while i < n and s[i] in '-+ 0#':\n"
+	       "            fl += s[i]\n"
 	       "            i += 1\n"
-	       "        while i < len(s) and s[i] in 'lhLzjt':\n"
+	       "        w = ''\n"
+	       "        if i < n and s[i] == '*':\n"
+	       "            wv = int(a[ai]) if ai < len(a) else 0\n"
+	       "            ai += 1\n"
+	       "            wv = ((wv + 0x80000000) & 0xffffffff) - 0x80000000\n"
+	       "            if wv < 0:\n"
+	       "                fl += '-'\n"
+	       "                wv = -wv\n"
+	       "            w = str(wv)\n"
 	       "            i += 1\n"
-	       "        spec = s[i] if i < len(s) else ''\n"
+	       "        else:\n"
+	       "            while i < n and s[i].isdigit():\n"
+	       "                w += s[i]\n"
+	       "                i += 1\n"
+	       "        pr = None\n"
+	       "        if i < n and s[i] == '.':\n"
+	       "            i += 1\n"
+	       "            pr = ''\n"
+	       "            if i < n and s[i] == '*':\n"
+	       "                pv = int(a[ai]) if ai < len(a) else 0\n"
+	       "                ai += 1\n"
+	       "                pv = ((pv + 0x80000000) & 0xffffffff) - 0x80000000\n"
+	       "                pr = str(pv) if pv >= 0 else None\n"
+	       "                i += 1\n"
+	       "            else:\n"
+	       "                while i < n and s[i].isdigit():\n"
+	       "                    pr += s[i]\n"
+	       "                    i += 1\n"
+	       "                pr = pr or '0'\n"
+	       "        ln = ''\n"
+	       "        while i < n and s[i] in 'hlLqjzt':\n"
+	       "            ln += s[i]\n"
+	       "            i += 1\n"
+	       "        spec = s[i] if i < n else ''\n"
 	       "        i += 1\n"
 	       "        v = a[ai] if ai < len(a) else 0\n"
 	       "        ai += 1\n"
-	       "        if spec in 'diu':\n"
-	       "            out.append(str(int(v)))\n"
-	       "        elif spec == 'x':\n"
-	       "            out.append(format(int(v) & 0xffffffffffffffff, 'x'))\n"
+	       "        bits = {'hh': 8, 'h': 16, 'l': 64, 'j': 64, 'z': 64, 't': 64,\n"
+	       "                'll': 128, 'q': 128, 'L': 128}.get(ln, 32)\n"
+	       "        pp = '' if pr is None else '.' + pr\n"
+	       "        if spec in 'di':\n"
+	       "            m = (1 << bits) - 1\n"
+	       "            x = int(v) & m\n"
+	       "            if x >> (bits - 1):\n"
+	       "                x -= 1 << bits\n"
+	       "            out.append(('%%' + fl + w + pp + 'd') %% x)\n"
+	       "        elif spec in 'uxXo':\n"
+	       "            x = int(v) & ((1 << bits) - 1)\n"
+	       "            if spec == 'o' and '#' in fl:\n"
+	       "                t = ('%%' + fl.replace('#', '') + pp + 'o') %% x\n"
+	       "                if not t.lstrip(' ').startswith('0'):\n"
+	       "                    t = '0' + t.lstrip(' ')\n"
+	       "                out.append(('%%' + ('-' if '-' in fl else '') + w + 's') %% t)\n"
+	       "            elif spec in 'xX' and '#' in fl and x == 0:\n"
+	       "                out.append(('%%' + fl.replace('#', '') + w + pp + spec) %% x)\n"
+	       "            else:\n"
+	       "                out.append(('%%' + fl + w + pp + ('d' if spec == 'u' else spec)) %% x)\n"
+	       "        elif spec in 'fFeEgGaA':\n"
+	       "            x = float(v)\n"
+	       "            if spec in 'aA':\n"
+	       "                out.append(('%%' + ('-' if '-' in fl else '') + w + 's') %% x.hex())\n"
+	       "            else:\n"
+	       "                out.append(('%%' + fl + w + pp + spec) %% x)\n"
 	       "        elif spec == 'c':\n"
-	       "            out.append(chr(int(v) & 0xff))\n"
+	       "            out.append(('%%' + fl.replace('0', '') + w + 's') %% chr(int(v) & 0xff))\n"
 	       "        elif spec == 's':\n"
-	       "            out.append(_cstr(int(v)))\n"
+	       "            out.append(('%%' + fl.replace('0', '') + w + pp + 's') %% _cstr(int(v)))\n"
 	       "        elif spec == 'p':\n"
-	       "            out.append(hex(int(v)))\n"
+	       "            out.append(('%%' + fl.replace('0', '') + w + 's') %% (hex(int(v)) if v else '(nil)'))\n"
+	       "        elif spec == 'n':\n"
+	       "            pass\n"
 	       "        else:\n"
 	       "            out.append('%%' + spec)\n"
 	       "    return ''.join(out)\n");
@@ -2056,8 +2199,19 @@ int main(int argc, char **argv)
 	printf("\n# --- статика ---\n");
 	printf("SP = %lld\n", (static_end + 63) & ~63LL);
 	printf("HP = SP + (1 << 22)\n");
-	printf("_reserve(HP)                  # статика + стек: страницы ленивые\n");
+	printf("_reserve(HP)                  # статика + стек\n");
 	emit_statics();
+	/* таблица указателей на функции -- после статики: её данные тоже
+	 * могут добавить внешние функции */
+	{
+		int k;
+		printf("_FTAB = [None");
+		for (k = 0; k < ndeffn; k++)
+			printf(", %s", deffn[k]);
+		for (k = 0; k < nextfn; k++)
+			printf(", %s", extfn[k]);
+		printf("]\n");
+	}
 	if (have_main) {
 		/* как у C: код возврата main, без лишнего вывода в stdout */
 		printf("\nif __name__ == \"__main__\":\n");
