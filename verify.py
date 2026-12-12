@@ -94,6 +94,7 @@ CASES = [
     ("float-overflow", "int main(void){float b=3.0e38f;float x=b*10.0f;return x>b;}"),
     ("uns-cmp-lazy", "int main(void){unsigned a=0;return ((a-1)>5u)+((a-1)/2>5u)*2;}"),
     ("malloc-free-loop", "void *malloc(unsigned long n);void free(void *p);void *realloc(void *p,unsigned long n);int main(void){int i,s=0;int *p;for(i=0;i<20000;i++){p=malloc(64);p[0]=i;s+=p[0]&1;free(p);}p=malloc(8);p[0]=5;p=realloc(p,4000);p[999]=7;return (s==10000)+p[0]*10+p[999]*100;}"),
+    ("compl-and", "int main(void){unsigned b=0x0f0f,c=0x3333,d=0x5555;return (int)(((b&c)|(~b&d))&255);}"),
     ("fnv-hash", "unsigned h(char *s){unsigned x=2166136261u;while(*s){x^=(unsigned char)*s++;x*=16777619u;}return x;} int main(void){return h(\"hello\")%251;}"),
 ]
 

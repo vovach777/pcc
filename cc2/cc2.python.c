@@ -77,7 +77,7 @@ static int is_leaf(int op)
 }
 static int is_binary(int op)
 {
-	if (op >= 10 && op <= 21) return 1;
+	if (op >= 10 && op <= 19) return 1;     /* 20 COMPL -- унарный */
 	switch (op) {
 	case 25: case 26: case 27: case 28: case 29: case 30:
 	case 31: case 32: case 33: case 34: case 35: case 48:
