@@ -25,11 +25,12 @@ python case.py
 * беззнаковый: тоже bigint, но с **ленивой маской**: `& (2^N-1)` ставится
   только в точках наблюдения — `>>`, `/`, `%`, сравнения, ветвление,
   запись/приведение к типу. `N` берётся из типа самой операции (32 для
-  `unsigned`, 128 для `unsigned long long`, ...), а не из глобального
+  `unsigned`, 64 для `unsigned long`/`unsigned long long`, ...), а не из глобального
   предела: маска коммутирует с `+ - * & | ^ <<`, поэтому её можно
   откладывать (см. otcc_py-style lazy masking).
 
-**Память** — сырые байты, и каждый тип занимает целое число байт:
+**Память** — сырые байты, и каждый тип занимает целое число байт. Модель
+данных -- LP64, как gcc на x86_64 (общий ABI `any-cpython-any-f64`):
 
 | C-тип | знак | N хранения | байт |
 |---|---|---|---|
@@ -39,8 +40,9 @@ python case.py
 | `unsigned short` | u | 16 | 2 |
 | `int` | s | 32 | 4 |
 | `long` | s | 64 | 8 |
-| `long long` | s | 128 | 16 |
-| `unsigned` (`int`/`long`/`long long`) | u | 32 / 64 / 128 | 4 / 8 / 16 |
+| `long long` | s | 64 | 8 |
+| `unsigned` (`int`/`long`/`long long`) | u | 32 / 64 / 64 | 4 / 8 / 8 |
+| указатель, `size_t`, `intptr_t`, `intmax_t` | | 64 | 8 |
 | `float` | — | 32 (IEEE) | 4 |
 | `double` | — | 64 (IEEE) | 8 |
 
@@ -62,7 +64,7 @@ python case.py
 
 `stdint.h` (`arch/python/include/stdint.h`): `int8_t/16/32/64_t` =
 `signed char/short/int/long`, `uint8_t/16/32/64_t` -- их беззнаковые,
-`intptr_t`/`uintptr_t` = `long`, `intmax_t` = `long long` (128 бит), плюс
+`intptr_t`/`uintptr_t` = `long`, `intmax_t` = `long` (LP64), плюс
 `*_least*`/`*_fast*`, пределы `INTn_MIN/MAX`, `UINTn_MAX`, `SIZE_MAX` и
 макросы `INTn_C`.
 
@@ -198,8 +200,6 @@ NaN/inf вместо `ValueError`/`OverflowError` (`sqrt(-1)` -> NaN,
   bound-методы `pack_into/unpack_from`, без memoryview-вьюшек. По бенчу
   это ~= `mv[p>>2]` и кратно быстрее `to_bytes`/`int.from_bytes`
   (запись i32 7.44 мс против 28.75, чтение 11.50 против 23.78);
-* ширина 16 байт (`long long`/`unsigned long long`, 128 бит) — два
-  64-битных слова;
 * тип задаёт декодирование: знак расширяется от бита N-1, беззнаковое —
   нулями; заворот по маске N происходит при записи.
 
@@ -252,7 +252,7 @@ make check                        # = python verify.py
 2. **Модель** (21 программа, где gcc не эталон): ожидаемое значение
    вычисляет спецификация `W(x, N)`/`U(x, N)` в самом харнессе.
    bigint-умножение, заворот при записи int/long/long long, явные
-   приведения, unsigned (32 и 128 бит, ленивая маска, сравнение со
+   приведения, unsigned (32 и 64 бит, ленивая маска, сравнение со
    знаковым), усекающее деление/остаток, `sizeof`.
 3. **Программы `tests/py/*.c`** с заголовками (`cpp -I arch/python/include`):
    вывод и код возврата против `gcc -O2 -lm`. `md5_stdint.c` (Rosetta Code
@@ -261,7 +261,7 @@ make check                        # = python verify.py
 
 ```
 ----
-pass=113 fail=0
+pass=114 fail=0
 ```
 
 ## Двухпроходная сборка pcc

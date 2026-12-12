@@ -43,7 +43,8 @@
  *
  * Память -- сырые байты, поэтому каждый тип занимает целое число байт.
  * Беззнаковые типы имеют ту же ширину, что и знаковые (традиционный C):
- * unsigned int 32, unsigned long 64, unsigned long long 128.
+ * unsigned int 32, unsigned long 64, unsigned long long 64 (LP64, как gcc
+ * на x86_64: общий ABI any-cpython-any-f64).
  * Заворот (маска N) -- в точках наблюдения, см. cc2.python.c.
  */
 #define SZCHAR		8
@@ -51,7 +52,7 @@
 #define SZSHORT		16
 #define SZINT		32
 #define SZLONG		64
-#define SZLONGLONG	128
+#define SZLONGLONG	64
 #define SZFLOAT		32
 #define SZDOUBLE	64
 #define SZLDOUBLE	64
@@ -88,8 +89,8 @@
 #define	MAX_INT		0x7fffffffLL
 #define	MIN_LONG	(-0x7fffffffffffffffLL-1)
 #define	MAX_LONG	0x7fffffffffffffffLL
-#define	MIN_LONGLONG	(-0x7fffffffffffffffLL-1)	/* реально -2^127 */
-#define	MAX_LONGLONG	0x7fffffffffffffffLL		/* реально  2^127-1 */
+#define	MIN_LONGLONG	(-0x7fffffffffffffffLL-1)
+#define	MAX_LONGLONG	0x7fffffffffffffffLL
 #define	MAX_UNSIGNED	0x7fffffffLL
 #define	MAX_ULONG	0x7fffffffffffffffLL
 #define	MAX_ULONGLONG	0x7fffffffffffffffLL

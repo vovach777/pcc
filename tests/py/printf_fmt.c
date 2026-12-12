@@ -10,6 +10,7 @@ int main(void)
 	printf("[%c][%3c][%-3c|][%s][%.2s][%6s][%-6s|]\n", 'A', 'B', 'C', "hello", "hello", "ab", "ab");
 	printf("[%f][%.2f][%8.3f][%e][%.3e][%g][%g][%G]\n", 3.14159, 3.14159, -2.5, 12345.678, 0.000123, 0.0001, 1e20, 1e-10);
 	printf("[%*d][%-*d|][%.*f]\n", 6, 7, 6, 7, 2, 1.23456);
+	printf("[%lld][%llu][%llx][%20lld][%jd]\n", (long long)l * 1000, (unsigned long long)-1, (unsigned long long)l, -9223372036854775807LL - 1, (intmax_t)l);
 	printf("[%%][%5.1f%%]\n", 99.5);
 	return 0;
 }

@@ -94,13 +94,15 @@ CASES = [
     ("float-overflow", "int main(void){float b=3.0e38f;float x=b*10.0f;return x>b;}"),
     ("uns-cmp-lazy", "int main(void){unsigned a=0;return ((a-1)>5u)+((a-1)/2>5u)*2;}"),
     ("malloc-free-loop", "void *malloc(unsigned long n);void free(void *p);void *realloc(void *p,unsigned long n);int main(void){int i,s=0;int *p;for(i=0;i<20000;i++){p=malloc(64);p[0]=i;s+=p[0]&1;free(p);}p=malloc(8);p[0]=5;p=realloc(p,4000);p[999]=7;return (s==10000)+p[0]*10+p[999]*100;}"),
+    ("ull-to-float", "int main(void){unsigned long long u=0;u=u-1;float f=u;return (f>1e19f)+(f<2e19f)*2;}"),
+    ("ll-is-64", "int main(void){long long a=1;a=a<<62;unsigned long long b=0;b=b-1;return (sizeof(long long)==8)+(a>0)*2+((b>>63)==1)*4;}"),
     ("compl-and", "int main(void){unsigned b=0x0f0f,c=0x3333,d=0x5555;return (int)(((b&c)|(~b&d))&255);}"),
     ("fnv-hash", "unsigned h(char *s){unsigned x=2166136261u;while(*s){x^=(unsigned char)*s++;x*=16777619u;}return x;} int main(void){return h(\"hello\")%251;}"),
 ]
 
 # Модель, которой обязана следовать каждая программа (спецификация, не кодоген):
 #   регистр -- bigint (беззнаковый -- 150 бит), заворот только при записи/приведении.
-N_INT, N_LONG, N_LLONG = 32, 64, 128
+N_INT, N_LONG, N_LLONG = 32, 64, 64   # LP64
 N_UNS = N_INT       # unsigned традиционный: ширина как у знакового
 
 
@@ -126,9 +128,9 @@ MODEL_CASES = [
     ("cast-int-of-big", "int a=1000000;long p;p=a*a;return (int)p;", W(10**12, N_INT)),
     ("uns-32-shift", "unsigned a=1;a=a<<40;return a;", 0),
     ("uns-32-hi", "unsigned a=1;a=a<<31;return a>>31;", 1),
-    ("ull-128-hi", "unsigned long long a=1;a=a<<120;return (a>>100)==(1<<20);", 1),
+    ("ull-64-hi", "unsigned long long a=1;a=a<<60;return (a>>40)==(1<<20);", 1),
     ("uns-32-wrap", "unsigned a=1;a=a<<31;a=a+a;return a;", 0),
-    ("ull-128-wrap", "unsigned long long a=1;a=a<<127;a=a+a;return a>0;", 0),
+    ("ull-64-wrap", "unsigned long long a=1;a=a<<63;a=a+a;return a>0;", 0),
     ("uns-vs-neg", "int a=0-1;unsigned b=1;return a>b;", 1),
     ("uns-to-signed", "unsigned a=1;a=(a<<100)+12345;return (int)a;", 12345),
     ("uns-to-signed-neg", "unsigned a=1;a=a<<31;return (int)a;", W(2**31, N_INT)),
@@ -141,11 +143,9 @@ MODEL_CASES = [
      int(U(2**62, N_UNS) < 2)),
     ("lazy-neg-uns", "unsigned a=0;a=a-1;return a>>31;",
      int(U(-1, N_UNS) >> 31)),
-    # unsigned long long -- 128 бит: 2^128-1 шире float -> inf (у gcc 64 бита, не эталон)
-    ("ull-to-float-inf", "unsigned long long u=0;u=u-1;float f=u;return f>3.0e38f;", 1),
     # возврат -- приведение к типу функции "как при присваивании"
     ("ret-wrap-call", "return f(50000)<0;} int f(int a){return a*a;", int(W(50000**2, N_INT) < 0)),
-    ("ll-ptr", "long long v=1;long long *p=&v;*p=*p<<100;return *p>0;", 1),
+    ("ll-ptr", "long long v=1;long long *p=&v;*p=*p<<40;return *p>0;", 1),
     # libc-подмножество цели python
     ("libc-string", 'char *s="hello";char *d=strdup(s);d[0]=72;return strlen(d)*10+strcmp(s,d);', 82),
     ("libc-strtol", 'return strtol("ff",0,16);', 255),
@@ -154,7 +154,7 @@ MODEL_CASES = [
     ("libc-sscanf", 'int a;int b;sscanf("12 34","%d %d",&a,&b);return a+b;', 46),
     ("libc-realloc", 'int *p=malloc(4);p[0]=41;p=realloc(p,8);return p[0]+1;', 42),
     ("sizeof", "return sizeof(char)*1000000+sizeof(short)*10000+sizeof(int)*100+sizeof(long long)*1+sizeof(unsigned)*100000000;",
-     1 * 1000000 + 2 * 10000 + 4 * 100 + 16 + 4 * 100000000),
+     1 * 1000000 + 2 * 10000 + 4 * 100 + 8 + 4 * 100000000),
     ("assign-in-cond", 'long long v; int i=3, s=0; while((v = i - 1) >= 0){s += (int)v; i -= 1;} return s;', 3),
     ("libc-sscanf-star", 'char nm[32]; int r=sscanf("1 2 3 4 5 foo","%*d %*d %*d %*d %*d %31s",nm); return r*100 + nm[0];', 202),
 ]

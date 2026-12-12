@@ -1,7 +1,7 @@
 #ifndef _PCC_PY_STDINT_H
 #define _PCC_PY_STDINT_H
-/* цель python: char 8, short 16, int 32, long 64, long long 128 бит,
- * указатель 64 бита */
+/* цель python, LP64: char 8, short 16, int 32, long 64, long long 64 бит,
+ * указатель 64 бита (как gcc на x86_64) */
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
 typedef short int16_t;
@@ -31,8 +31,8 @@ typedef uint64_t uint_fast64_t;
 
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
-typedef long long intmax_t;
-typedef unsigned long long uintmax_t;
+typedef long intmax_t;
+typedef unsigned long uintmax_t;
 
 #define INT8_MIN (-128)
 #define INT8_MAX 127
@@ -60,6 +60,6 @@ typedef unsigned long long uintmax_t;
 #define UINT32_C(c) c ## U
 #define INT64_C(c) c ## L
 #define UINT64_C(c) c ## UL
-#define INTMAX_C(c) c ## LL
-#define UINTMAX_C(c) c ## ULL
+#define INTMAX_C(c) c ## L
+#define UINTMAX_C(c) c ## UL
 #endif
