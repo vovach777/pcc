@@ -338,12 +338,27 @@ static int fn_id(const char *name)
 static int main_pn;
 static int main_poff[8];
 
+/* имя -> номер статики: открытая адресация (было: перебор всех статик со
+ * strcmp -- квадрат по их числу; при самосборке strcmp -- цикл на Питоне) */
+#define STATHASH 4096           /* степень двойки, >= 4 * MAXSTAT */
+static int stat_hidx[STATHASH];  /* номер статики + 1; 0 -- пусто */
+
+static unsigned stat_hash(const char *s)
+{
+	unsigned h = 2166136261u;
+	while (*s)
+		h = (h ^ (unsigned char)*s++) * 16777619u;
+	return h;
+}
+
 static int stat_find(const char *name)
 {
-	int i;
-	for (i = 0; i < nsobj; i++)
-		if (strcmp(sobj[i].name, name) == 0)
-			return i;
+	unsigned h = stat_hash(name) & (STATHASH - 1);
+	while (stat_hidx[h]) {
+		if (strcmp(sobj[stat_hidx[h] - 1].name, name) == 0)
+			return stat_hidx[h] - 1;
+		h = (h + 1) & (STATHASH - 1);
+	}
 	return -1;
 }
 
@@ -358,6 +373,12 @@ static int stat_get(const char *name)
 	snprintf(sobj[nsobj].name, sizeof sobj[0].name, "%s", name);
 	sobj[nsobj].size = 0;
 	sobj[nsobj].off = 0;
+	{
+		unsigned h = stat_hash(name) & (STATHASH - 1);
+		while (stat_hidx[h])
+			h = (h + 1) & (STATHASH - 1);
+		stat_hidx[h] = nsobj + 1;
+	}
 	nsobj++;
 	return nsobj - 1;
 }
@@ -1453,7 +1474,7 @@ static void emit_stmt(Node *n)
 
 /* Рантайм, вшиваемый в каждую сгенерированную программу. */
 /* BEGIN GENERATED CRT -- tools/gen_crt.py, не править руками */
-/* crt/stdio.py sha256:d2e67dd210814dfc */
+/* crt/stdio.py sha256:46ebd9adce988910 */
 static void emit_crt(void)
 {
 	static const char *src[] = {
@@ -1704,84 +1725,105 @@ static void emit_crt(void)
 		"= True\\n            return -1\\n        return b[0]\\n\\n    def ungetc(self, c, f):\\n        c = i",
 		"nt(c)\\n        if c == -1:\\n            return -1\\n        fo = self._fobj(f)\\n        if fo is ",
 		"None:\\n            return -1\\n        fo.eof = False\\n        fo.pushback.append(c & 255)\\n     ",
-		"   return c & 255\\n\\n    def fgets(self, s, size, f):\\n        size = int(size)\\n        if size",
-		" <= 0:\\n            return 0\\n        fo = self._fobj(f)\\n        if fo is None:\\n            se",
-		"lf._on_error(\"fgets of bad FILE\")\\n            return 0\\n        out = bytearray()\\n        whil",
-		"e len(out) + 1 < size:\\n            c = self.fgetc(f)\\n            if c < 0:\\n                br",
-		"eak\\n            out.append(c)\\n            if c == 10:\\n                break\\n        if not o",
-		"ut:\\n            return 0\\n        out.append(0)\\n        self._write_bytes(s, bytes(out))\\n    ",
-		"    return s\\n\\n    def fread(self, ptr, size, nmemb, f):\\n        size, nmemb = int(size), int(",
-		"nmemb)\\n        need = size * nmemb\\n        if need <= 0:\\n            return 0\\n        fo = s",
-		"elf._fobj(f)\\n        if fo is None:\\n            self._on_error(\"fread of bad FILE\")\\n         ",
-		"   return 0\\n        out = bytearray()\\n        while fo.pushback and len(out) < need:\\n        ",
-		"    out.append(fo.pushback.pop())\\n        rem = need - len(out)\\n        if rem > 0:\\n         ",
-		"   if fo.kind in (\"in\", \"out\"):\\n                while rem > 0:\\n                    avail = sel",
-		"f._in_len - self._in_pos\\n                    if avail > 0:\\n                        take = rem ",
-		"if rem < avail else avail\\n                        out.extend(self._in_buf[self._in_pos : self._",
-		"in_pos + take])\\n                        self._in_pos += take\\n                        rem -= ta",
-		"ke\\n                    else:\\n                        if not self._refill_stdin():\\n           ",
-		"                 fo.eof = True\\n                            break\\n            elif fo.fh is not",
-		" None:\\n                data = fo.fh.read(rem)\\n                if len(data) < rem:\\n           ",
-		"         fo.eof = True\\n                out.extend(data)\\n            else:\\n                sel",
-		"f._on_error(\"fread of bad FILE\")\\n        if not out:\\n            return 0\\n        self._write",
-		"_bytes(ptr, bytes(out))\\n        return len(out) // size if size else 0\\n\\n    def fwrite(self, ",
-		"ptr, size, nmemb, f):\\n        size, nmemb = int(size), int(nmemb)\\n        need = size * nmemb\\",
-		"n        if need <= 0:\\n            return 0\\n        data = self._read_bytes(ptr, need)\\n      ",
-		"  self.write_stream(f, data)\\n        return nmemb\\n\\n    def fopen(self, path, mode):\\n        ",
-		"p = self._read_cstr(path).decode(\"latin1\")\\n        m = self._read_cstr(mode).decode(\"latin1\")\\n",
-		"        if \"b\" not in m:\\n            m += \"b\"\\n        try:\\n            fh = open(p, m)\\n     ",
-		"   except OSError as exc:\\n            self._set_errno(exc.errno or 2)\\n            return 0\\n  ",
-		"      fid = self._next_fid\\n        self._next_fid += 1\\n        self._files[fid] = FileObj(\"fil",
-		"e\", fh)\\n        return fid\\n\\n    def fclose(self, f):\\n        fo = self._fobj(f)\\n        if ",
-		"fo is not None and fo.fh is not None:\\n            fo.fh.close()\\n            fo.fh = None\\n    ",
-		"        return 0\\n        if fo is not None and fo.kind == \"out\":\\n            self.flush_out()\\",
-		"n            return 0\\n        return -1\\n\\n    def fflush(self, f):\\n        if f == 0 or f is ",
-		"None:\\n            self.flush_out()\\n            for fo in self._files.values():\\n              ",
-		"  if fo.fh is not None:\\n                    try:\\n                        fo.fh.flush()\\n      ",
-		"              except OSError:\\n                        pass\\n            return 0\\n        if f ",
-		"== 2:\\n            self.flush_out()\\n            return 0\\n        if f == 3:\\n            if no",
-		"t self._capture:\\n                try:\\n                    sys.stderr.buffer.flush()\\n         ",
-		"       except OSError:\\n                    pass\\n            return 0\\n        fo = self._fobj(",
-		"f)\\n        if fo is not None:\\n            if fo.kind == \"out\":\\n                self.flush_out",
-		"()\\n            elif fo.fh is not None:\\n                try:\\n                    fo.fh.flush()",
-		"\\n                except OSError as exc:\\n                    fo.err = True\\n                   ",
-		" self._set_errno(exc.errno or 5)\\n                    return -1\\n            return 0\\n        r",
-		"eturn -1\\n\\n    def fseek(self, f, offset, whence):\\n        fo = self._fobj(f)\\n        if fo i",
-		"s None or fo.fh is None:\\n            self._set_errno(9)\\n            return -1\\n        try:\\n ",
-		"           fo.fh.seek(int(offset), int(whence))\\n            fo.eof = False\\n            fo.push",
-		"back.clear()\\n            return 0\\n        except OSError as exc:\\n            fo.err = True\\n ",
-		"           self._set_errno(exc.errno or 22)\\n            return -1\\n\\n    def ftell(self, f):\\n ",
-		"       fo = self._fobj(f)\\n        if fo is None or fo.fh is None:\\n            self._set_errno(",
-		"9)\\n            return -1\\n        try:\\n            return int(fo.fh.tell()) - len(fo.pushback)",
-		"\\n        except OSError as exc:\\n            fo.err = True\\n            self._set_errno(exc.err",
-		"no or 29)\\n            return -1\\n\\n    def rewind(self, f):\\n        fo = self._fobj(f)\\n      ",
-		"  if fo is not None and fo.fh is not None:\\n            try:\\n                fo.fh.seek(0, 0)\\n",
-		"                fo.eof = False\\n                fo.err = False\\n                fo.pushback.clea",
-		"r()\\n            except OSError:\\n                pass\\n        return 0\\n\\n    def feof(self, f",
-		"):\\n        fo = self._fobj(f)\\n        return 1 if (fo is not None and fo.eof) else 0\\n\\n    de",
-		"f ferror(self, f):\\n        fo = self._fobj(f)\\n        return 1 if (fo is not None and fo.err) ",
-		"else 0\\n\\n    def clearerr(self, f):\\n        fo = self._fobj(f)\\n        if fo is not None:\\n  ",
-		"          fo.eof = False\\n            fo.err = False\\n        return 0\\n\\n    def format(self, f",
-		"mt, args):\\n        return format_c(fmt, args, self._read_cstr, mlong=self.mlong, on_error=self.",
-		"_on_error)\\n\\n    def format_parsed(self, parsed, args):\\n        return format_parsed(parsed, a",
-		"rgs, self._read_cstr, mlong=self.mlong, on_error=self._on_error)\\n\\n    def printf(self, fmt, *a",
-		"rgs):\\n        return self.write_stdout(self.format(fmt, args))\\n\\n    def printf_parsed(self, p",
-		"arsed, *args):\\n        return self.write_stdout(self.format_parsed(parsed, args))\\n\\n    def fp",
-		"rintf(self, stream, fmt, *args):\\n        return self.write_stream(stream, self.format(fmt, args",
-		"))\\n\\n    def fprintf_parsed(self, stream, parsed, *args):\\n        return self.write_stream(str",
-		"eam, self.format_parsed(parsed, args))\\n\\n    def sprintf(self, dst, fmt, *args):\\n        data ",
-		"= self.format(fmt, args) + b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(da",
-		"ta) - 1\\n\\n    def sprintf_parsed(self, dst, parsed, *args):\\n        data = self.format_parsed(",
-		"parsed, args) + b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(data) - 1\\n\\n",
-		"    def snprintf(self, dst, n, fmt, *args):\\n        data = self.format(fmt, args)\\n        n = ",
-		"int(n)\\n        if n <= 0:\\n            return len(data)\\n        self._write_bytes(dst, data[: ",
-		"n - 1] + b\"\\\\x00\")\\n        return len(data)\\n\\n    def snprintf_parsed(self, dst, n, parsed, *a",
-		"rgs):\\n        data = self.format_parsed(parsed, args)\\n        n = int(n)\\n        if n <= 0:\\n",
-		"            return len(data)\\n        self._write_bytes(dst, data[: n - 1] + b\"\\\\x00\")\\n        ",
-		"return len(data)\\n\\n    def close_files(self):\\n        self.flush_out()\\n        for fo in self",
-		"._files.values():\\n            if fo.fh is not None:\\n                try:\\n                    ",
-		"fo.fh.close()\\n                except Exception:\\n                    pass\\n                fo.f",
-		"h = None\\n'\n",
+		"   return c & 255\\n\\n    def fgets(self, s, size, f):\\n        \"\"\"fgets: \\u0441\\u0442\\u0440\\u043",
+		"e\\u043a\\u0430 \\u0446\\u0435\\u043b\\u0438\\u043a\\u043e\\u043c \\u0441\\u0440\\u0435\\u0437\\u0430\\u043c\\u0",
+		"438 \\u0431\\u0443\\u0444\\u0435\\u0440\\u0430 (bytes.find / readline \\u043d\\u0430 C),\\n        \\u0430",
+		" \\u043d\\u0435 \\u043f\\u043e\\u0431\\u0430\\u0439\\u0442\\u043d\\u043e \\u0447\\u0435\\u0440\\u0435\\u0437 fg",
+		"etc. \\u0411\\u0430\\u0439\\u0442\\u044b \\u0438 \\u0444\\u043b\\u0430\\u0433 EOF -- \\u043a\\u0430\\u043a \\u",
+		"0443 \\u043f\\u043e\\u0431\\u0430\\u0439\\u0442\\u043d\\u043e\\u0433\\u043e.\"\"\"\\n        size = int(size)\\",
+		"n        if size <= 0:\\n            return 0\\n        fo = self._fobj(f)\\n        if fo is None:",
+		"\\n            self._on_error(\"fgets of bad FILE\")\\n            return 0\\n        lim = size - 1\\",
+		"n        out = bytearray()\\n        done = False\\n        pb = fo.pushback\\n        while pb and",
+		" len(out) < lim:          # \\u0441\\u043d\\u0430\\u0447\\u0430\\u043b\\u0430 \\u0432\\u043e\\u0437\\u0432\\",
+		"u0440\\u0430\\u0449\\u0451\\u043d\\u043d\\u043e\\u0435 ungetc\\n            c = pb.pop()\\n            ou",
+		"t.append(c)\\n            if c == 10:\\n                done = True\\n                break\\n      ",
+		"  if not done and len(out) < lim:\\n            if fo.kind == \"in\":\\n                while True:\\",
+		"n                    pos, ln = self._in_pos, self._in_len\\n                    if pos >= ln:\\n  ",
+		"                      if not self._refill_stdin():\\n                            fo.eof = True\\n ",
+		"                           break\\n                        continue\\n                    end = po",
+		"s + (lim - len(out))\\n                    if end > ln:\\n                        end = ln\\n      ",
+		"              buf = self._in_buf\\n                    i = buf.find(b\"\\\\n\", pos, end)\\n          ",
+		"          if i >= 0:\\n                        out += buf[pos:i + 1]\\n                        sel",
+		"f._in_pos = i + 1\\n                        break\\n                    out += buf[pos:end]\\n     ",
+		"               self._in_pos = end\\n                    if len(out) >= lim:\\n                    ",
+		"    break\\n            elif fo.kind == \"file\" and fo.fh is not None:\\n                want = lim",
+		" - len(out)\\n                line = fo.fh.readline(want)\\n                if len(line) < want an",
+		"d not line.endswith(b\"\\\\n\"):\\n                    fo.eof = True\\n                out += line\\n  ",
+		"          else:\\n                while len(out) < lim:\\n                    c = self.fgetc(f)\\n ",
+		"                   if c < 0:\\n                        break\\n                    out.append(c)\\n",
+		"                    if c == 10:\\n                        break\\n        if not out:\\n           ",
+		" return 0\\n        out.append(0)\\n        self._write_bytes(s, bytes(out))\\n        return s\\n\\n",
+		"    def fread(self, ptr, size, nmemb, f):\\n        size, nmemb = int(size), int(nmemb)\\n        ",
+		"need = size * nmemb\\n        if need <= 0:\\n            return 0\\n        fo = self._fobj(f)\\n  ",
+		"      if fo is None:\\n            self._on_error(\"fread of bad FILE\")\\n            return 0\\n   ",
+		"     out = bytearray()\\n        while fo.pushback and len(out) < need:\\n            out.append(f",
+		"o.pushback.pop())\\n        rem = need - len(out)\\n        if rem > 0:\\n            if fo.kind in",
+		" (\"in\", \"out\"):\\n                while rem > 0:\\n                    avail = self._in_len - self",
+		"._in_pos\\n                    if avail > 0:\\n                        take = rem if rem < avail e",
+		"lse avail\\n                        out.extend(self._in_buf[self._in_pos : self._in_pos + take])\\",
+		"n                        self._in_pos += take\\n                        rem -= take\\n            ",
+		"        else:\\n                        if not self._refill_stdin():\\n                           ",
+		" fo.eof = True\\n                            break\\n            elif fo.fh is not None:\\n        ",
+		"        data = fo.fh.read(rem)\\n                if len(data) < rem:\\n                    fo.eof ",
+		"= True\\n                out.extend(data)\\n            else:\\n                self._on_error(\"fre",
+		"ad of bad FILE\")\\n        if not out:\\n            return 0\\n        self._write_bytes(ptr, byte",
+		"s(out))\\n        return len(out) // size if size else 0\\n\\n    def fwrite(self, ptr, size, nmemb",
+		", f):\\n        size, nmemb = int(size), int(nmemb)\\n        need = size * nmemb\\n        if need",
+		" <= 0:\\n            return 0\\n        data = self._read_bytes(ptr, need)\\n        self.write_str",
+		"eam(f, data)\\n        return nmemb\\n\\n    def fopen(self, path, mode):\\n        p = self._read_c",
+		"str(path).decode(\"latin1\")\\n        m = self._read_cstr(mode).decode(\"latin1\")\\n        if \"b\" n",
+		"ot in m:\\n            m += \"b\"\\n        try:\\n            fh = open(p, m)\\n        except OSErro",
+		"r as exc:\\n            self._set_errno(exc.errno or 2)\\n            return 0\\n        fid = self",
+		"._next_fid\\n        self._next_fid += 1\\n        self._files[fid] = FileObj(\"file\", fh)\\n       ",
+		" return fid\\n\\n    def fclose(self, f):\\n        fo = self._fobj(f)\\n        if fo is not None a",
+		"nd fo.fh is not None:\\n            fo.fh.close()\\n            fo.fh = None\\n            return 0",
+		"\\n        if fo is not None and fo.kind == \"out\":\\n            self.flush_out()\\n            ret",
+		"urn 0\\n        return -1\\n\\n    def fflush(self, f):\\n        if f == 0 or f is None:\\n         ",
+		"   self.flush_out()\\n            for fo in self._files.values():\\n                if fo.fh is no",
+		"t None:\\n                    try:\\n                        fo.fh.flush()\\n                    ex",
+		"cept OSError:\\n                        pass\\n            return 0\\n        if f == 2:\\n         ",
+		"   self.flush_out()\\n            return 0\\n        if f == 3:\\n            if not self._capture:",
+		"\\n                try:\\n                    sys.stderr.buffer.flush()\\n                except OS",
+		"Error:\\n                    pass\\n            return 0\\n        fo = self._fobj(f)\\n        if f",
+		"o is not None:\\n            if fo.kind == \"out\":\\n                self.flush_out()\\n            ",
+		"elif fo.fh is not None:\\n                try:\\n                    fo.fh.flush()\\n              ",
+		"  except OSError as exc:\\n                    fo.err = True\\n                    self._set_errno",
+		"(exc.errno or 5)\\n                    return -1\\n            return 0\\n        return -1\\n\\n    ",
+		"def fseek(self, f, offset, whence):\\n        fo = self._fobj(f)\\n        if fo is None or fo.fh ",
+		"is None:\\n            self._set_errno(9)\\n            return -1\\n        try:\\n            fo.fh",
+		".seek(int(offset), int(whence))\\n            fo.eof = False\\n            fo.pushback.clear()\\n  ",
+		"          return 0\\n        except OSError as exc:\\n            fo.err = True\\n            self.",
+		"_set_errno(exc.errno or 22)\\n            return -1\\n\\n    def ftell(self, f):\\n        fo = self",
+		"._fobj(f)\\n        if fo is None or fo.fh is None:\\n            self._set_errno(9)\\n            ",
+		"return -1\\n        try:\\n            return int(fo.fh.tell()) - len(fo.pushback)\\n        except",
+		" OSError as exc:\\n            fo.err = True\\n            self._set_errno(exc.errno or 29)\\n     ",
+		"       return -1\\n\\n    def rewind(self, f):\\n        fo = self._fobj(f)\\n        if fo is not N",
+		"one and fo.fh is not None:\\n            try:\\n                fo.fh.seek(0, 0)\\n                ",
+		"fo.eof = False\\n                fo.err = False\\n                fo.pushback.clear()\\n           ",
+		" except OSError:\\n                pass\\n        return 0\\n\\n    def feof(self, f):\\n        fo =",
+		" self._fobj(f)\\n        return 1 if (fo is not None and fo.eof) else 0\\n\\n    def ferror(self, f",
+		"):\\n        fo = self._fobj(f)\\n        return 1 if (fo is not None and fo.err) else 0\\n\\n    de",
+		"f clearerr(self, f):\\n        fo = self._fobj(f)\\n        if fo is not None:\\n            fo.eof",
+		" = False\\n            fo.err = False\\n        return 0\\n\\n    def format(self, fmt, args):\\n    ",
+		"    return format_c(fmt, args, self._read_cstr, mlong=self.mlong, on_error=self._on_error)\\n\\n  ",
+		"  def format_parsed(self, parsed, args):\\n        return format_parsed(parsed, args, self._read_",
+		"cstr, mlong=self.mlong, on_error=self._on_error)\\n\\n    def printf(self, fmt, *args):\\n        r",
+		"eturn self.write_stdout(self.format(fmt, args))\\n\\n    def printf_parsed(self, parsed, *args):\\n",
+		"        return self.write_stdout(self.format_parsed(parsed, args))\\n\\n    def fprintf(self, stre",
+		"am, fmt, *args):\\n        return self.write_stream(stream, self.format(fmt, args))\\n\\n    def fp",
+		"rintf_parsed(self, stream, parsed, *args):\\n        return self.write_stream(stream, self.format",
+		"_parsed(parsed, args))\\n\\n    def sprintf(self, dst, fmt, *args):\\n        data = self.format(fm",
+		"t, args) + b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(data) - 1\\n\\n    d",
+		"ef sprintf_parsed(self, dst, parsed, *args):\\n        data = self.format_parsed(parsed, args) + ",
+		"b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(data) - 1\\n\\n    def snprintf",
+		"(self, dst, n, fmt, *args):\\n        data = self.format(fmt, args)\\n        n = int(n)\\n        ",
+		"if n <= 0:\\n            return len(data)\\n        self._write_bytes(dst, data[: n - 1] + b\"\\\\x00",
+		"\")\\n        return len(data)\\n\\n    def snprintf_parsed(self, dst, n, parsed, *args):\\n        d",
+		"ata = self.format_parsed(parsed, args)\\n        n = int(n)\\n        if n <= 0:\\n            retu",
+		"rn len(data)\\n        self._write_bytes(dst, data[: n - 1] + b\"\\\\x00\")\\n        return len(data)",
+		"\\n\\n    def close_files(self):\\n        self.flush_out()\\n        for fo in self._files.values()",
+		":\\n            if fo.fh is not None:\\n                try:\\n                    fo.fh.close()\\n ",
+		"               except Exception:\\n                    pass\\n                fo.fh = None\\n'\n",
 		0
 	};
 	int i;
