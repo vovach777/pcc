@@ -8,7 +8,10 @@ typedef struct _pcc_FILE FILE;
 #define stdout ((FILE *)2)
 #define stderr ((FILE *)3)
 #define EOF (-1)
-#define BUFSIZ 65536
+#define BUFSIZ 8192
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -32,6 +35,9 @@ int fputs(char *s, FILE *f);
 unsigned long fread(void *p, unsigned long sz, unsigned long n, FILE *f);
 unsigned long fwrite(void *p, unsigned long sz, unsigned long n, FILE *f);
 int fflush(FILE *f);
+int setvbuf(FILE *f, char *buf, int mode, unsigned long size);
+void setbuf(FILE *f, char *buf);
+void setlinebuf(FILE *f);
 int feof(FILE *f);
 int ferror(FILE *f);
 void clearerr(FILE *f);

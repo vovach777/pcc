@@ -113,8 +113,9 @@ stdio -- общее ядро трёх компиляторов `crt/stdio.py` (�
 `printf`-семейство (C99/LP64: флаги, ширина, точность, `*`,
 `hh h l ll j z t L`, `d i u o x X c s p f F e E g G a A %`),
 `putchar/getchar/putc/getc/fputc/fgetc/ungetc/puts/fputs/fgets/fread/fwrite`,
-`fopen/fclose/fflush/fseek/ftell/rewind/feof/ferror`. Буферизация как в C:
-терминал -- построчно, пайп -- блоками 64 КБ (`PCC_LINE_BUFFERED=1` --
+`fopen/fclose/fflush/fseek/ftell/rewind/feof/ferror`,
+`setvbuf/setbuf/setlinebuf`. Буферизация как в C (glibc): терминал --
+построчно, пайп и файл -- блоками `st_blksize` (4 КБ) (`PCC_LINE_BUFFERED=1` --
 построчно всегда), stdout сбрасывается перед stderr и перед чтением stdin,
 при `exit` и при исключении; SIGPIPE -> код 141. `FILE*` -- номер потока:
 `stdin` 1, `stdout` 2, `stderr` 3, `fopen` -- 4 и дальше, 0 -- ошибка.
