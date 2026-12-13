@@ -135,6 +135,19 @@ bfcode(struct symtab **sp, int cnt)
 	NODE *n;
 	int i;
 
+	/* структуры по значению: cc2.python не видит их раскладку из
+	 * обращений в теле (поля читаются как отдельные слоты), поэтому
+	 * сообщаем её строкой "$ @starg <функция> <смещение> <размер>" */
+	for (i = 0; i < cnt; i++) {
+		char buf[300];
+		if (sp[i]->stype != STRTY && sp[i]->stype != UNIONTY)
+			continue;
+		snprintf(buf, sizeof buf, "@starg %s %d %d",
+		    getexname(cftnsp), (int)(sp[i]->soffset / SZCHAR),
+		    (int)(tsize(sp[i]->stype, sp[i]->sdf, sp[i]->sap) / SZCHAR));
+		send_passt(IP_ASM, xstrdup(buf));
+	}
+
 	if (xtemps == 0)
 		return;
 

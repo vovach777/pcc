@@ -29,6 +29,8 @@ enum { T_VOID = 0, T_BOOL = 1, T_CHAR, T_UCHAR, T_SHORT, T_USHORT,
 typedef struct Node {
 	int op, ty;
 	int fpswap;         /* ATTR_FP_SWAPPED: фронтенд обратил сравнение (NaN!) */
+	int ssz;            /* ATTR_P2STRUCT: размер структуры в байтах */
+	int sslot;          /* STCALL: слот кадра fb-sslot под копию результата */
 	long long val, rval;
 	char name[256];
 	struct Node *l, *r;
@@ -49,6 +51,9 @@ static int nitems;
 
 /* параметры текущей функции: смещения от fb (положительные), ширины, типы */
 static int poff[64], pw[64], pty[64], np;
+#define PTY_STRUCT (-1)     /* структура по значению: в кадре, pw -- размер */
+/* "$ @starg <функция> <смещение> <размер>" от cc0 (arch/python/code.c) */
+static int saoff[64], sasz[64], nsa;
 
 /* TEMP, у которого берут адрес (ADDROF, op 58; появляется с cc0 -xtemps):
  * живёт не в переменной Python, а в слоте кадра ниже локалов, по адресу fb-off.
@@ -82,7 +87,7 @@ static int is_binary(int op)
 	switch (op) {
 	case 25: case 26: case 27: case 28: case 29: case 30:
 	case 31: case 32: case 33: case 34: case 35: case 48:
-	case 49: case 50: case 51: case 55: case 41: case 43:
+	case 49: case 50: case 55: case 41: case 43:
 	case 45: case 53: case 39: case 40:
 		return 1;
 	}
@@ -207,6 +212,8 @@ static Node *parse_node(void)
 				}
 				if (at == 1 && a0 == 1)
 					n->fpswap = 1;
+				if (at == 7)            /* ATTR_P2STRUCT: размер, выравнивание */
+					n->ssz = (int)a0;
 			}
 		}
 	}
@@ -772,6 +779,12 @@ static int is_slotplus(Node *n, int *off)
 static void addparam(int off, int w, int ty)
 {
 	int i, j;
+	for (i = 0; i < nsa; i++)
+		if (off >= saoff[i] && off < saoff[i] + sasz[i]) {
+			if (ty == PTY_STRUCT && off == saoff[i])
+				break;          /* сама структура */
+			return;                 /* поле структуры-параметра */
+		}
 	for (i = 0; i < np; i++) {
 		if (poff[i] == off) {
 			if (w > pw[i]) { pw[i] = w; pty[i] = ty; }
@@ -862,6 +875,22 @@ static void pscan(Node *n)
 	}
 	pscan(n->l);
 	pscan(n->r);
+}
+
+static int nstslot;
+
+static void scanstcalls(Node *n, int *frame)
+{
+	if (!n)
+		return;
+	if ((n->op == 45 || n->op == 46) && n->sslot == 0) {
+		*frame += (n->ssz + 15) & ~15;
+		n->sslot = *frame;
+		nstslot++;
+	}
+	scanstcalls(n->l, frame);
+	if (is_binary(n->op))
+		scanstcalls(n->r, frame);
 }
 
 /* есть ли обращения к кадру (REG r5) */
@@ -1216,7 +1245,14 @@ static int argadvance(int ty)
 /* запись аргумента _m[off] в слот параметра типа ty по адресу fb+off */
 static void emit_param_store(int off, int ty)
 {
-	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+	int n, b, base, i;
+	if (ty == PTY_STRUCT) {
+		/* копия структуры (bytearray) от вызывающего */
+		i = pidx(off);
+		printf("HEAP[fb+%d:fb+%d] = p%d", off, off + pw[i], off);
+		return;
+	}
+	n = objbytes(ty); b = tybits(ty); base = tybase(ty);
 	if (is_pointer(ty))
 		printf("_st8(HEAP, fb+%d, p%d & 0xffffffffffffffff)",
 		    off, off);
@@ -1233,6 +1269,82 @@ static void emit_param_store(int off, int ty)
 	}
 }
 
+
+/* структура/объединение (не указатель на неё) */
+static int is_sou(int ty)
+{
+	return !is_pointer(ty) && (tybase(ty) == 15 || tybase(ty) == 16);
+}
+
+/* выражение-адрес без побочных эффектов и вызовов: можно вычислить дважды */
+static int pure_addr(Node *n)
+{
+	if (!n) return 0;
+	switch (n->op) {
+	case 2: case 4: case 6: case 7: case 8:
+		return 1;
+	case 10: case 11: case 14: case 15: case 16: case 18: case 19:
+		return pure_addr(n->l) && pure_addr(n->r);
+	case 23: case 37: case 58:
+		return pure_addr(n->l);
+	}
+	return 0;
+}
+
+/* адрес структуры-lvalue (левая часть STASG) */
+static void emit_saddr(Node *lv)
+{
+	if (lv && lv->op == 23) {
+		emit_expr(lv->l, lv->l->ty);
+		return;
+	}
+	if (lv && lv->op == 2) {
+		long long a = static_addr(lv->name);
+		if (a < 0) {
+			fprintf(stderr, "cc2.python: unknown static object '%s'\n",
+			    lv->name);
+			exit(1);
+		}
+		printf("%lld", a + (long long)lv->val);
+		return;
+	}
+	fprintf(stderr, "cc2.python: struct assignment to unsupported lvalue (op %d)\n",
+	    lv ? lv->op : -1);
+	exit(1);
+}
+
+static Node *saddr_expr(Node *lv)
+{
+	return lv && lv->op == 23 ? lv->l : lv;
+}
+
+/* STASG как оператор: HEAP[d:d+k] = HEAP[s:s+k] (срез копирует, перекрытие
+ * не мешает); со сложными адресами -- через _stasg */
+static void emit_stasg_stmt(Node *n)
+{
+	int k = n->ssz;
+	if (k <= 0) {
+		fprintf(stderr, "cc2.python: struct assignment without size\n");
+		exit(1);
+	}
+	if (pure_addr(saddr_expr(n->l)) && pure_addr(n->r)) {
+		printf("HEAP[(");
+		emit_saddr(n->l);
+		printf("):(");
+		emit_saddr(n->l);
+		printf(") + %d] = HEAP[(", k);
+		emit_expr(n->r, n->r->ty);
+		printf("):(");
+		emit_expr(n->r, n->r->ty);
+		printf(") + %d]", k);
+		return;
+	}
+	printf("_stasg(");
+	emit_saddr(n->l);
+	printf(", ");
+	emit_expr(n->r, n->r->ty);
+	printf(", %d)", k);
+}
 
 /* значение rhs уже лежит в диапазоне типа ty (заворот не нужен) */
 static int inrange(Node *r, int ty)
@@ -1309,10 +1421,21 @@ static void emit_expr(Node *n, int ty)
 	long long off;
 	if (!n) { printf("None"); return; }
 	switch (n->op) {
-	case 41: case 42: {                    /* CALL / UCALL */
+	case 45: case 46:
+		if (n->sslot > 0) {             /* копия результата в свой слот */
+			int s = n->sslot;
+			n->sslot = -s;          /* сам вызов -- ниже, как CALL */
+			printf("_stasg(fb-%d, ", s);
+			emit_expr(n, ty);
+			printf(", %d)", n->ssz);
+			n->sslot = s;
+			return;
+		}
+		/* FALLTHROUGH */
+	case 41: case 42: {                    /* CALL / UCALL / STCALL / USTCALL */
 		Node *args[64];
 		int narg = 0, i;
-		if (n->op == 41 && n->r)
+		if ((n->op == 41 || n->op == 45) && n->r)
 			flatten_args(n->r, args, &narg);
 		if (!n->l || n->l->op != 4 || n->l->name[0] == 0) {
 			/* через указатель: номер -> функция по _FTAB */
@@ -1374,6 +1497,10 @@ static void emit_expr(Node *n, int ty)
 	case 2: {                               /* статический объект: по адресу */
 		long long a = static_addr(n->name);
 		int k;
+		if (a >= 0 && is_sou(n->ty)) {          /* структура: её адрес */
+			printf("%lld", a + (long long)n->val);
+			return;
+		}
 		if (a < 0) {
 			fprintf(stderr, "cc2.python: unknown static object '%s'\n",
 			    n->name);
@@ -1400,6 +1527,26 @@ static void emit_expr(Node *n, int ty)
 		emit_load_post(n->ty, k);
 		return;
 	}
+	case 50:                                /* STASG: значение -- адрес цели */
+		printf("_stasg(");
+		emit_saddr(n->l);
+		printf(", ");
+		emit_expr(n->r, n->r->ty);
+		printf(", %d)", n->ssz);
+		return;
+	case 51:                                /* STARG: копия байтов структуры */
+		if (pure_addr(n->l)) {
+			printf("HEAP[(");
+			emit_expr(n->l, n->l->ty);
+			printf("):(");
+			emit_expr(n->l, n->l->ty);
+			printf(") + %d]", n->ssz);
+		} else {
+			printf("_stv(");
+			emit_expr(n->l, n->l->ty);
+			printf(", %d)", n->ssz);
+		}
+		return;
 	case 58: {                              /* ADDROF */
 		int m = memtemp(n->l);
 		if (m >= 0) {
@@ -1670,6 +1817,15 @@ static int ind = 12;     /* отступ операторов: 12 в диспе�
 static void emit_stmt(Node *n)
 {
 	if (!n) return;
+	/* struct-присваивание как оператор: UMUL(STASG) или STASG */
+	if (n->op == 23 && n->l && n->l->op == 50 && is_sou(n->ty))
+		n = n->l;
+	if (n->op == 50) {
+		pads(ind);
+		emit_stasg_stmt(n);
+		putchar('\n');
+		return;
+	}
 	if (n->op == 49) {  /* ASSIGN */
 		pads(ind);
 		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
@@ -2295,6 +2451,8 @@ static void emit_runtime(void)
 	       "    if sz:\n"
 	       "        _bins.setdefault(sz, []).append(p)\n");
 	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n");
+	printf("def _stasg(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n");
+	printf("def _stv(a, k): return HEAP[a:a+k]\n");
 	printf("def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n");
 	printf("def _atoi(p):\n"
 	       "    s = _cstr(p).strip()\n"
@@ -2629,8 +2787,21 @@ int main(int argc, char **argv)
 				fname[0] = 0;
 			nitems = 0;
 			np = 0;
+			nsa = 0;
 			npool = 0;      /* узлы живут только внутри функции */
 			retlbl = -1;
+			continue;
+		}
+		if (ln[0] == '$') {
+			char sfn[256];
+			int so, ss;
+			/* только своя функция: при инлайне строка едет в чужое тело */
+			if (sscanf(ln + 1, " @starg %255s %d %d", sfn, &so, &ss) == 3 &&
+			    strcmp(sfn, fname) == 0 && nsa < 64) {
+				saoff[nsa] = so;
+				sasz[nsa] = ss;
+				nsa++;
+			}
 			continue;
 		}
 		if (ln[0] == '^') {
@@ -2661,15 +2832,26 @@ int main(int argc, char **argv)
 			 * в теле видны все параметры и их раскладка восстанавливается
 			 * точно -- как у вызывающего. */
 			np = 0;
+			for (k = 0; k < nsa; k++)
+				addparam(saoff[k], sasz[k], PTY_STRUCT);
 			for (k = 0; k < nitems; k++)
 				if (items[k].kind == 0)
 					scanparams(items[k].n);
 			{
 				int off = ARGINIT / SZCHAR;
 				for (k = 0; k < np; k++) {
-					int al = talign_b(pty[k]);
+					int al;
+					if (pty[k] == PTY_STRUCT) {
+						/* смещение -- от фронтенда (выравнивание полей) */
+						if (poff[k] < off)
+							goto badmap;
+						off = poff[k] + ((pw[k] + 3) & ~3);
+						continue;
+					}
+					al = talign_b(pty[k]);
 					off = (off + al - 1) & ~(al - 1);
 					if (poff[k] != off) {
+					badmap:
 						fprintf(stderr, "cc2.python: %s: cannot map "
 						    "parameters (offset %d, expected %d; "
 						    "is cc0 run without -xtemps?)\n",
@@ -2680,7 +2862,7 @@ int main(int argc, char **argv)
 				}
 			}
 			for (k = 0; k < np; k++)
-				pbad[k] = 0;
+				pbad[k] = pty[k] == PTY_STRUCT;     /* всегда в кадре */
 			for (k = 0; k < nitems; k++)
 				if (items[k].kind == 0)
 					pscan(items[k].n);
@@ -2699,9 +2881,16 @@ int main(int argc, char **argv)
 					scanmemtemps(items[k].n, (autos + 15) & ~15);
 			frame = nmt ? ((autos + 15) & ~15) + 16 * nmt : autos;
 			frame = (frame + 15) & ~15;
+			/* результат STCALL -- в статическом буфере вызываемой функции;
+			 * у каждого места вызова свой слот в кадре, куда результат
+			 * копируется сразу (f(mk(1), mk(2)) иначе видит один буфер) */
+			nstslot = 0;
+			for (k = 0; k < nitems; k++)
+				if (items[k].kind == 0)
+					scanstcalls(items[k].n, &frame);
 			/* кадр нужен, только если к нему обращаются: под -xtemps
 			 * у функции без массивов и взятых адресов его нет */
-			hasframe = psize > 0 || nmt > 0;
+			hasframe = psize > 0 || nmt > 0 || nstslot > 0;
 			if (!hasframe)
 				for (k = 0; k < nitems && !hasframe; k++)
 					if (items[k].kind == 0 && uses_fb(items[k].n))
