@@ -15,7 +15,7 @@
  * Отрицание условия -- всегда "not (...)": на NaN !(a < b) != (a >= b).
  */
 
-static int s_stat_tails;        /* общих хвостов через "if pc == e" */
+static int s_stat_tails, s_stat_disp;   /* хвостов частями; локальных диспетчеров */        /* общих хвостов через "if pc == e" */
 static int nosharedtail;        /* -nosharedtail: такие хвосты -- диспетчером */
 
 /* ---------- блоки ---------- */
@@ -499,6 +499,167 @@ static void s_jump_out(int v, struct sctx *cx, struct slist *out)
 	sfail = 1;
 }
 
+#define MAXTE 64
+
+/* части подграфа sh по входам: R[i] -- достижимое из E[i] в обход других
+ * входов; узел, общий двум частям, сам становится входом; ord -- порядок,
+ * в котором часть ведёт лишь во входы позже себя */
+struct sparts {
+	int E[MAXTE], ord[MAXTE], n;
+	sword *R[MAXTE], *ent;
+};
+
+static int s_parts_plan(int *E0, int nE0, sword *sh, struct sparts *P)
+{
+	int i, j, u, w, grew;
+	sword *allow;
+	P->n = 0;
+	P->ent = set_new();
+	allow = set_new();
+	if (sfail) return 0;
+	for (i = 0; i < nE0; i++)
+		if (s_in(sh, E0[i]) && !SHAS(P->ent, E0[i])) {
+			if (P->n >= MAXTE) return 0;
+			SADD(P->ent, E0[i]);
+			P->E[P->n++] = E0[i];
+		}
+	do {
+		grew = 0;
+		for (i = 0; i < P->n && !sfail; i++) {
+			for (w = 0; w < snw; w++) allow[w] = sh[w] & ~P->ent[w];
+			SADD(allow, P->E[i]);
+			P->R[i] = reach_in(P->E[i], allow);
+		}
+		if (sfail) return 0;
+		for (i = 0; i < P->n && !grew; i++)
+			for (j = i + 1; j < P->n && !grew; j++)
+				for (u = 0; u < nsb && !grew; u++) {
+					int p, s2[2], k2, k, front = 1;
+					if (!SHAS(P->R[i], u) || !SHAS(P->R[j], u) || SHAS(P->ent, u))
+						continue;
+					/* фронт пересечения: ни один предок не в нём */
+					for (p = 0; p < nsb && front; p++) {
+						if (!SHAS(P->R[i], p) || !SHAS(P->R[j], p)) continue;
+						k2 = s_nsucc(p, s2);
+						for (k = 0; k < k2; k++)
+							if (s2[k] == u && !SHAS(P->ent, p)) front = 0;
+					}
+					if (!front) continue;
+					if (P->n >= MAXTE) return 0;
+					SADD(P->ent, u);
+					P->E[P->n++] = u;
+					grew = 1;
+				}
+	} while (grew);
+	{
+		int indeg[MAXTE], q, n = 0;
+		char adj[MAXTE][MAXTE];
+		memset(adj, 0, sizeof adj);
+		for (i = 0; i < P->n; i++) indeg[i] = 0;
+		for (i = 0; i < P->n; i++)
+			for (u = 0; u < nsb; u++) {
+				int s2[2], k2, k;
+				if (!SHAS(P->R[i], u)) continue;
+				k2 = s_nsucc(u, s2);
+				for (k = 0; k < k2; k++)
+					for (j = 0; j < P->n; j++)
+						if (j != i && s2[k] == P->E[j] && !adj[i][j]) {
+							adj[i][j] = 1;
+							indeg[j]++;
+						}
+			}
+		while (n < P->n) {
+			for (q = 0; q < P->n; q++)
+				if (indeg[q] == 0) break;
+			if (q == P->n) return 0;        /* цикл между частями */
+			P->ord[n++] = q;
+			indeg[q] = -1;
+			for (j = 0; j < P->n; j++)
+				if (adj[q][j]) indeg[j]--;
+		}
+	}
+	return 1;
+}
+
+/* "if pc == e: часть e" по порядку; стопы -- stop2 и входы дальше (помечены) */
+static void s_parts_emit(struct sparts *P, sword *stop2, struct sctx *cx, struct slist *out)
+{
+	int i, j, x;
+	struct sctx bx;
+	bx.cont = cx->cont; bx.brk = cx->brk; bx.disp = cx->disp;
+	for (i = 0; i < P->n && !sfail; i++) {
+		int k = P->ord[i];
+		struct slist el;
+		sword *st4 = set_copy(stop2), *fl4 = cx->flag ? set_copy(cx->flag) : set_new();
+		if (sfail) return;
+		for (j = i + 1; j < P->n; j++) {
+			SADD(st4, P->E[P->ord[j]]);
+			SADD(fl4, P->E[P->ord[j]]);
+		}
+		bx.stop = st4; bx.flag = fl4;
+		sl_init(&el);
+		s_region(P->E[k], P->R[k], &bx, &el);
+		if (sfail) return;
+		x = sn_new(SN_PCIF);
+		if (sfail) return;
+		sn[x].v = P->E[k];
+		sn[x].a = el.h;
+		sl_add(out, x);
+		s_stat_tails++;
+	}
+}
+
+/* общий хвост sh ветвей t/f; 1 -- выдан, 0 -- не подходит (диспетчер) */
+static int s_tails(int c, int t, int f, sword *tr, sword *fr,
+    sword *sh, sword *stop2, struct sctx *cx, struct slist *out)
+{
+	int E0[MAXTE], nE0 = 0, u, j, w;
+	struct sparts P;
+	struct sctx bx;
+	struct slist tlist, flist;
+	sword *fl2, *st3, *tr2, *fr2;
+
+	/* входы: цели рёбер снаружи sh */
+	for (u = 0; u < nsb; u++) {
+		int s2[2], k2, k, dup;
+		if (!sb[u].alive || SHAS(sh, u)) continue;
+		k2 = s_nsucc(u, s2);
+		for (j = 0; j < k2; j++) {
+			if (!s_in(sh, s2[j])) continue;
+			dup = 0;
+			for (k = 0; k < nE0; k++) if (E0[k] == s2[j]) dup = 1;
+			if (dup) continue;
+			if (nE0 >= MAXTE) return 0;
+			E0[nE0++] = s2[j];
+		}
+	}
+	if (!s_parts_plan(E0, nE0, sh, &P))
+		return 0;
+	/* ветви: стопы -- внешние, слияние и все входы (помечены) */
+	fl2 = cx->flag ? set_copy(cx->flag) : set_new();
+	st3 = set_copy(stop2);
+	tr2 = set_copy(tr);
+	fr2 = set_copy(fr);
+	if (sfail) return 0;
+	for (w = 0; w < snw; w++) {
+		fl2[w] |= P.ent[w];
+		st3[w] |= P.ent[w];
+		tr2[w] &= ~sh[w];
+		fr2[w] &= ~sh[w];
+	}
+	bx.cont = cx->cont; bx.brk = cx->brk; bx.disp = cx->disp;
+	bx.stop = st3; bx.flag = fl2;
+	sl_simple(out, SN_SETPC, -1);   /* старое pc не должно совпасть со входом */
+	sl_init(&tlist); sl_init(&flist);
+	if (!s_in(st3, t)) s_region(t, tr2, &bx, &tlist);
+	else s_stop_exit(t, &bx, &tlist);
+	if (!s_in(st3, f)) s_region(f, fr2, &bx, &flist);
+	else s_stop_exit(f, &bx, &flist);
+	sl_if(out, c, &tlist, &flist);
+	s_parts_emit(&P, stop2, cx, out);
+	return 1;
+}
+
 /*
  * Ветвление "if c -> t else f" в регионе rem (узлы без самого ветвления).
  * Возвращает 1 и точку слияния *merge (+ оставшиеся узлы *rest), если
@@ -524,55 +685,21 @@ static int s_branch(int c, int t, int f, sword *rem, struct sctx *cx,
 	if (sfail) return 0;
 	for (w = 0; w < snw; w++) sh[w] &= fr[w];
 	if (!set_empty(sh) && (set_count(sh) > 4 || s_has_cycle(sh))) {
-		/* общий хвост с одним входом e: ветви -- до e (там pc = e) или до
-		 * слияния, потом "if pc == e: хвост", дальше -- слияние */
-		int e = -1, u, ne = 0;
-		for (u = 0; u < nsb && ne < 2; u++) {
-			int s2[2], k2, j;
-			if (!sb[u].alive || SHAS(sh, u)) continue;
-			k2 = s_nsucc(u, s2);
-			for (j = 0; j < k2; j++)
-				if (s_in(sh, s2[j]) && s2[j] != e) { e = s2[j]; ne++; }
-		}
-		if (ne == 1 && !nosharedtail) {
-			sword *fl2, *st3, *tr2, *fr2;
-			struct slist el, tlist, flist;
-			int x;
-			fl2 = cx->flag ? set_copy(cx->flag) : set_new();
-			st3 = set_copy(stop2);
-			tr2 = set_copy(tr);
-			fr2 = set_copy(fr);
-			if (sfail) return 0;
-			SADD(fl2, e);
-			SADD(st3, e);
-			for (w = 0; w < snw; w++) { tr2[w] &= ~sh[w]; fr2[w] &= ~sh[w]; }
-			bx.cont = cx->cont; bx.brk = cx->brk; bx.disp = cx->disp;
-			bx.stop = st3; bx.flag = fl2;
-			sl_simple(out, SN_SETPC, -1);   /* старое pc не должно совпасть с e */
-			sl_init(&tlist); sl_init(&flist);
-			if (!s_in(st3, t)) s_region(t, tr2, &bx, &tlist);
-			else s_stop_exit(t, &bx, &tlist);
-			if (!s_in(st3, f)) s_region(f, fr2, &bx, &flist);
-			else s_stop_exit(f, &bx, &flist);
-			sl_if(out, c, &tlist, &flist);
-			/* хвост: стопы -- внешние и слияние, пометки -- внешние */
-			bx.stop = stop2; bx.flag = cx->flag;
-			sl_init(&el);
-			s_region(e, sh, &bx, &el);
-			if (sfail) return 0;
-			x = sn_new(SN_PCIF);
-			if (sfail) return 0;
-			sn[x].v = e;
-			sn[x].a = el.h;
-			sl_add(out, x);
-			s_stat_tails++;
-			if (m < 0) return 0;
+		/* общий хвост: ветви -- до его входов (там pc = вход) или до
+		 * слияния, потом входы по порядку: "if pc == e1: часть e1",
+		 * "if pc == e2: ..." -- часть e1 может лишь провалиться в
+		 * следующие входы (pc = e2). Узел, достижимый из двух частей,
+		 * сам становится входом; цикл между частями -- диспетчер. */
+		if (!nosharedtail && s_tails(c, t, f, tr, fr, sh, stop2, cx, out))
+		{
+			if (sfail || m < 0) return 0;
 			*rest = set_copy(rem);
 			if (sfail) return 0;
 			for (w = 0; w < snw; w++) (*rest)[w] &= ~(tr[w] | fr[w]);
 			*merge = m;
 			return 1;
 		}
+		if (sfail) return 0;
 	}
 	if (!set_empty(sh) && (set_count(sh) > 4 || s_has_cycle(sh))) {
 		/* общий хвост с несколькими входами: локальный диспетчер */
@@ -680,6 +807,29 @@ static void s_multi_entry(int *ex, int nex, sword *nodes, struct sctx *cx, struc
 		}
 		return;
 	}
+	if (!nosharedtail) {
+		/* pc уже = выход: внешние выходы -- проверками, внутренние --
+		 * частями по порядку */
+		struct sparts P;
+		if (s_parts_plan(ex, nex, nodes, &P)) {
+			for (i = 0; i < nex && !sfail; i++) {
+				struct slist body;
+				int x;
+				if (s_in(nodes, ex[i]) || s_in(cx->stop, ex[i])) continue;
+				sl_init(&body);
+				s_jump_out(ex[i], cx, &body);
+				if (body.h < 0) continue;
+				x = sn_new(SN_PCIF);
+				if (sfail) return;
+				sn[x].v = ex[i];
+				sn[x].a = body.h;
+				sl_add(out, x);
+			}
+			s_parts_emit(&P, cx->stop, cx, out);
+			return;
+		}
+		if (sfail) return;
+	}
 	s_dispatcher(nodes, ex, nex, cx, out);
 }
 
@@ -689,6 +839,7 @@ static void s_dispatcher(sword *nodes, int *xo, int nxo, struct sctx *cx, struct
 {
 	struct slist lb;
 	int u, lp, nouts = 0, *outs;
+	s_stat_disp++;
 	outs = malloc((nsb + nxo + 1) * sizeof(int));
 	if (!outs) { sfail = 1; return; }
 	for (u = 0; u < nxo; u++) {

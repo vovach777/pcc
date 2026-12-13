@@ -3158,7 +3158,7 @@ int main(int argc, char **argv)
 		printf("    _sys.exit(_r & 0xffffffff)\n");
 	}
 	if (sstats)
-		fprintf(stderr, "cc2.python: функций %d, без pc %d, с локальным pc %d, for range %d, общих хвостов %d\n",
-		    s_stat_fns, s_stat_struct, s_stat_partial, nfor, s_stat_tails);
+		fprintf(stderr, "cc2.python: функций %d, без pc %d, с локальным pc %d, for range %d, частей хвостов %d, диспетчеров %d\n",
+		    s_stat_fns, s_stat_struct, s_stat_partial, nfor, s_stat_tails, s_stat_disp);
 	return 0;
 }

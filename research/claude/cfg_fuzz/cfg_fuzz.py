@@ -197,7 +197,7 @@ def main():
                 cp = run([CC2, "-stats", *flag, ir])
                 py = cp.stdout
                 if not flag:
-                    m = re.search(rb"\xd0\xbe\xd0\xb1\xd1\x89\xd0\xb8\xd1\x85 \xd1\x85\xd0\xb2\xd0\xbe\xd1\x81\xd1\x82\xd0\xbe\xd0\xb2 (\d+)", cp.stderr)
+                    m = re.search(rb"\xd1\x85\xd0\xb2\xd0\xbe\xd1\x81\xd1\x82\xd0\xbe\xd0\xb2 (\d+)", cp.stderr)
                     if m:
                         tails += int(m.group(1))
                 pf = os.path.join(w, "p.py")
