@@ -282,7 +282,7 @@ static int objbytes(int ty);
  * Код обращается к объекту через NAME (значение по адресу) и ICON с именем
  * (сам адрес). Адреса -- индексы в HEAP, статика растёт от 8 вверх.
  */
-#define MAXSTAT 1024
+#define MAXSTAT 8192
 struct statobj {
 	char name[64];
 	long long addr;
@@ -295,7 +295,7 @@ static long long static_end;
 
 /* определённые в IR функции: их аргументы -- пары (смещение, значение);
  * всё прочее -- внешние (libc), им аргументы передаются как значения */
-#define MAXFN 256
+#define MAXFN 4096
 static char deffn[MAXFN][64];
 static int ndeffn;
 
@@ -312,7 +312,7 @@ static int is_defined_fn(const char *name)
  * свои функции -- 1..ndeffn в порядке определения, внешние (libc), у
  * которых взяли адрес, -- дальше по мере появления. Вызов через
  * указатель -- _FTAB[p](...). */
-#define MAXEXTFN 64
+#define MAXEXTFN 1024
 static char extfn[MAXEXTFN][64];
 static int nextfn;
 
@@ -340,7 +340,7 @@ static int main_poff[8];
 
 /* имя -> номер статики: открытая адресация (было: перебор всех статик со
  * strcmp -- квадрат по их числу; при самосборке strcmp -- цикл на Питоне) */
-#define STATHASH 4096           /* степень двойки, >= 4 * MAXSTAT */
+#define STATHASH 32768          /* степень двойки, >= 4 * MAXSTAT */
 static int stat_hidx[STATHASH];  /* номер статики + 1; 0 -- пусто */
 
 static unsigned stat_hash(const char *s)
@@ -402,17 +402,29 @@ static int dirwidth(const char *dir)
 }
 
 /* тип доступа к имени из кода: NAME -- объект, ICON -- адрес */
-#define MAXACC 512
+#define MAXACC 8192
 static struct { char name[64]; int w; } acc[MAXACC];
 static int nacc;
 
+/* имя -> первая встреченная ширина доступа; хеш как у статики */
+#define ACCHASH 32768           /* степень двойки, >= 4 * MAXACC */
+static int acc_hidx[ACCHASH];   /* номер в acc[] + 1; 0 -- пусто */
+
+static int acc_find(const char *name)
+{
+	unsigned h = stat_hash(name) & (ACCHASH - 1);
+	while (acc_hidx[h]) {
+		if (strcmp(acc[acc_hidx[h] - 1].name, name) == 0)
+			return acc_hidx[h] - 1;
+		h = (h + 1) & (ACCHASH - 1);
+	}
+	return -1;
+}
+
 static int acc_width(const char *name)
 {
-	int i;
-	for (i = 0; i < nacc; i++)
-		if (strcmp(acc[i].name, name) == 0)
-			return acc[i].w;
-	return 4;                               /* разумное умолчание */
+	int i = acc_find(name);
+	return i >= 0 ? acc[i].w : 4;           /* разумное умолчание */
 }
 
 /* разобранная строка данных */
@@ -571,9 +583,19 @@ static void note_access(const char *ln)
 	}
 	if (nm[0] == 0 || isdigit((unsigned char)nm[0]) || nm[0] == '-')
 		return;
-	if (nacc < MAXACC) {
+	if (acc_find(nm) >= 0)
+		return;                         /* ширина -- по первому обращению */
+	if (nacc >= MAXACC) {
+		fprintf(stderr, "cc2.python: too many static objects accessed\n");
+		exit(1);
+	}
+	{
+		unsigned h = stat_hash(nm) & (ACCHASH - 1);
 		snprintf(acc[nacc].name, sizeof acc[0].name, "%s", nm);
 		acc[nacc].w = objbytes(op == 2 ? ty : deref_ty(ty));
+		while (acc_hidx[h])
+			h = (h + 1) & (ACCHASH - 1);
+		acc_hidx[h] = nacc + 1;
 		nacc++;
 	}
 }
@@ -2310,9 +2332,14 @@ int main(int argc, char **argv)
 		char nm[256];
 		if (lines[i][0] == '"')
 			note_access(lines[i]);
-		else if (lines[i][0] == '!' && ndeffn < MAXFN &&
-		    sscanf(lines[i] + 2, "%*d %*d %*d %*d %*d %255s", nm) == 1)
+		else if (lines[i][0] == '!' &&
+		    sscanf(lines[i] + 2, "%*d %*d %*d %*d %*d %255s", nm) == 1) {
+			if (ndeffn >= MAXFN) {
+				fprintf(stderr, "cc2.python: too many functions\n");
+				return 1;
+			}
 			snprintf(deffn[ndeffn++], sizeof deffn[0], "%s", nm);
+		}
 	}
 	measure_statics();
 

@@ -329,6 +329,10 @@ puto(struct istat *w)
 			pp = xmalloc(sizeof(struct interpass_prolog));
 			memcpy(pp, ip, sizeof(struct interpass_prolog));
 			pp->ip_lblnum += lbloff;
+			/* метка возврата -- из того же диапазона меток функции:
+			 * GOTO на неё в теле сдвинуты на lbloff, значит и она */
+			if (pp->ipp_ip.ip_lbl)
+				pp->ipp_ip.ip_lbl += lbloff;
 #ifdef PCC_DEBUG
 			if (ip->type == IP_EPILOG && crslab != pp->ip_lblnum)
 				cerror("puto: %d != %d", crslab, pp->ip_lblnum);
