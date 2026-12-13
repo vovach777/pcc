@@ -25,6 +25,8 @@ struct sblk {
 	int c;          /* условие (номер в cnd[]) для TR_BR */
 	int t, f;       /* преемники: TR_GOTO -- t; TR_BR -- t (истина), f */
 	int alive;
+	int ord;        /* порядок в IR: обратное ребро -- в блок не позже себя */
+	int hdr;        /* цель обратного ребра: заголовок цикла, не сливать */
 };
 
 /* условие: лист (узел CBRANCH->l), not, and, or */
@@ -37,7 +39,7 @@ static Node **spool;
 static int nspool, spoolcap;
 static struct scnd *cnd;
 static int ncnd, cndcap;
-static int sentry, sfail, s_hasframe, s_frame;
+static int sentry, sfail, s_hasframe, s_frame, s_curord;
 static int *spred_cnt;
 
 static int s_newcnd(int k, Node *n, int a, int b)
@@ -54,6 +56,7 @@ static int s_newblk(void)
 	sb[nsb].s0 = nspool;
 	sb[nsb].alive = 1;
 	sb[nsb].t = sb[nsb].f = -1;
+	sb[nsb].ord = s_curord;
 	return nsb++;
 }
 
@@ -683,6 +686,26 @@ static void s_dispatcher(sword *nodes, int *xo, int nxo, struct sctx *cx, struct
 	free(outs);
 }
 
+/* число разных выходов цикла ln (короткие хвосты return не в счёт) */
+static int s_loop_nexits(sword *ln)
+{
+	int u, n = 0, *ex = malloc((nsb + 1) * sizeof(int));
+	if (!ex) { sfail = 1; return 0; }
+	for (u = 0; u < nsb; u++) {
+		int sc[2], m, k, j, dup;
+		if (!SHAS(ln, u)) continue;
+		m = s_nsucc(u, sc);
+		for (k = 0; k < m; k++) {
+			if (s_in(ln, sc[k]) || s_inl_ret(sc[k])) continue;
+			dup = 0;
+			for (j = 0; j < n; j++) if (ex[j] == sc[k]) dup = 1;
+			if (!dup) ex[n++] = sc[k];
+		}
+	}
+	free(ex);
+	return n;
+}
+
 static void s_region(int cur, sword *nodes, struct sctx *cx, struct slist *out)
 {
 	sword *nd = set_copy(nodes);
@@ -732,6 +755,57 @@ static void s_region(int cur, sword *nodes, struct sctx *cx, struct slist *out)
 							sstk[sp++] = u;
 							break;
 						}
+				}
+			}
+			/* хвосты, которые из цикла уходят только в return (одним входом
+			 * из цикла, без выходов наружу), -- часть тела цикла: в Python
+			 * return выходит сам, иначе это лишние выходы и диспетчер */
+			{
+				int grew = 1;
+				while (grew && !sfail && s_loop_nexits(ln) > 1) {
+					grew = 0;
+					for (u = 0; u < nsb && !sfail && !grew; u++) {
+						int sc[2], n, k;
+						if (!SHAS(ln, u)) continue;
+						n = s_nsucc(u, sc);
+						for (k = 0; k < n; k++) {
+							int v = sc[k], x, ok = 1;
+							sword *R, *allow;
+							if (!s_in(sub, v) || SHAS(ln, v) || s_inl_ret(v)) continue;
+							allow = set_copy(sub);
+							if (sfail) return;
+							for (w = 0; w < snw; w++) allow[w] &= ~ln[w];
+							R = reach_in(v, allow);
+							if (sfail) return;
+							for (x = 0; x < nsb && ok; x++) {
+								int s2[2], m, j;
+								if (!SHAS(R, x)) continue;
+								m = s_nsucc(x, s2);
+								for (j = 0; j < m; j++)
+									if (!s_in(R, s2[j])) ok = 0;   /* выход наружу */
+							}
+							{
+								int nin = 0;    /* рёбра в R снаружи R */
+								for (x = 0; x < nsb && ok; x++) {
+									int s2[2], m, j;
+									if (!sb[x].alive || SHAS(R, x)) continue;
+									m = s_nsucc(x, s2);
+									for (j = 0; j < m; j++)
+										if (s_in(R, s2[j])) {
+											if (!SHAS(ln, x)) ok = 0;   /* вход не из цикла */
+											nin++;
+										}
+								}
+								/* один вход: хвост встаёт в одно место тела,
+								 * без общих кусков у веток */
+								if (nin != 1) ok = 0;
+							}
+							if (!ok) continue;
+							for (w = 0; w < snw; w++) ln[w] |= R[w];
+							grew = 1;
+							break;
+						}
+					}
 				}
 			}
 			ex = malloc((nsb + 1) * sizeof(int));
@@ -843,8 +917,10 @@ static int s_build(int retlbl)
 	sentry = -1;
 	for (i = 0; i < nitems && !sfail; i++) {
 		Node *n = items[i].n;
+		s_curord = i;
 		if (items[i].kind == 1) {
 			int b = lmap_get(items[i].label);
+			sb[b].ord = i;
 			if (cur >= 0 && sb[cur].term == TR_NONE) {
 				if (cur == retb) sb[cur].term = TR_RET;
 				else { sb[cur].term = TR_GOTO; sb[cur].t = b; }
@@ -890,6 +966,15 @@ static int s_build(int retlbl)
 	}
 	for (i = 0; i < nsb; i++)
 		if (sb[i].term == TR_NONE) return 0;
+	/* заголовки циклов по порядку IR: пустой блок-переход, в который идёт
+	 * обратное ребро, не сливаем -- иначе вложенные while(1) { while(1) {
+	 * while (c) ... } } схлопываются в один заголовок и вложенность теряется */
+	for (i = 0; i < nsb; i++) {
+		int sc[2], n = s_nsucc(i, sc), k;
+		for (k = 0; k < n; k++)
+			if (sc[k] >= 0 && sb[i].ord >= sb[sc[k]].ord)
+				sb[sc[k]].hdr = 1;
+	}
 	return 1;
 }
 
@@ -929,7 +1014,7 @@ static int s_resolve(int x)
 {
 	int guard = 0;
 	while (sb[x].alive && sb[x].ns == 0 && sb[x].term == TR_GOTO &&
-	    sb[x].t != x && guard++ < nsb)
+	    sb[x].t != x && !sb[x].hdr && guard++ < nsb)
 		x = sb[x].t;
 	return x;
 }
