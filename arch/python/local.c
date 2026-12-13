@@ -349,23 +349,19 @@ ninval(CONSZ off, int fsz, NODE *p)
 	SFP sfp = p->n_scon;
 #endif
 	TWORD t;
-	int i;
 
 	t = p->n_type;
 	switch (t) {
 	case LONGLONG:
 	case ULONGLONG:
-		i = (glval(p) >> 32);
-		slval(p, glval(p) & 0xffffffff);
-		p->n_type = INT;
-		ninval(off, 32, p);
-		slval(p, i);
-		ninval(off+32, 32, p);
-		break;
 	case LONG:
 	case ULONG:
-		printf("%o ; %o\n", (int)((glval(p) >> 16) & 0177777),
-		    (int)(glval(p) & 0177777));
+		/* 64 бита одним словом (.long = SZLONG); было наследие pdp11:
+		 * "старшие ; младшие" 16-битные половины, cc2 их не понимал и
+		 * оставлял нули */
+		if (p->n_sp != NULL)
+			return 0;       /* адрес -- общим путём */
+		printf("* \t.long %lld\n", (long long)glval(p));
 		break;
 #ifndef LANG_CXX
 	case FLOAT:

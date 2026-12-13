@@ -276,6 +276,7 @@ static int deref_ty(int ty)
 static void emit_expr(Node *n, int ty);
 static int qnum;         /* имена qaN/qbN для деления без tdiv/tmod */
 static int inrange(Node *r, int ty);
+static void emit_wrapped(Node *rhs, int ty);
 static int objbytes(int ty);
 
 /* --- статические данные: объекты в низу HEAP ---
@@ -299,6 +300,13 @@ struct statobj {
 };
 static struct statobj sobj[MAXSTAT];
 static int nsobj;
+
+/* Скалярная статика без взятого адреса живёт в глобальной переменной
+ * Питона G<имя>, а не в HEAP: чтение -- LOAD_GLOBAL вместо индекса во
+ * вьюхе. Условия: к имени обращаются только как NAME со смещением 0 и
+ * одним типом; нет ICON с этим именем (адрес) ни в коде, ни в данных.
+ * Начальное значение берётся из HEAP после инициализации статики. */
+static int noglobals, gp_off;    /* acc[].gty: 0 -- нет NAME, >0 -- тип+1, -1 -- нельзя */
 static long long static_end;
 
 /* определённые в IR функции: их аргументы -- пары (смещение, значение);
@@ -411,7 +419,7 @@ static int dirwidth(const char *dir)
 
 /* тип доступа к имени из кода: NAME -- объект, ICON -- адрес */
 #define MAXACC 8192
-static struct { char name[64]; int w; } acc[MAXACC];
+static struct { char name[64]; int w, gty; } acc[MAXACC];
 static int nacc;
 
 /* имя -> первая встреченная ширина доступа; хеш как у статики */
@@ -432,7 +440,7 @@ static int acc_find(const char *name)
 static int acc_width(const char *name)
 {
 	int i = acc_find(name);
-	return i >= 0 ? acc[i].w : 4;           /* разумное умолчание */
+	return i >= 0 && acc[i].w >= 0 ? acc[i].w : 4;  /* разумное умолчание */
 }
 
 /* разобранная строка данных */
@@ -559,53 +567,57 @@ static int parse_data(const char *ln, struct dline *d)
 }
 
 /* запомнить ширину доступа к имени из строки кода: NAME -- объект, ICON -- адрес */
+static void gp_note(int i, int op, int ty, long long val);
+
 static void note_access(const char *ln)
 {
-	int op, ty;
+	int op, ty, i;
+	long long val;
 	char nm[64];
-	const char *last;
+	char *p = (char *)ln + 2, *q;
 
-	if (sscanf(ln + 2, "%d %d", &op, &ty) != 2)
+	/* op тип квалификатор значение имя [ + атрибуты] */
+	op = (int)strtol(p, &q, 10);
+	if (q == p || (op != 2 && op != 4))
 		return;
-	if (op != 2 && op != 4)
+	p = q;
+	ty = (int)strtol(p, &q, 10); p = q;
+	strtol(p, &q, 10); p = q;
+	val = strtoll(p, &q, 10);
+	if (q == p)
 		return;
-	/* последний токен -- имя, если оно не числовое */
-	last = ln + 2;
-	{
-		const char *q = last, *t = last;
-		while (*q) {
-			if (*q == ' ' || *q == '\t') {
-				if (t != q) last = t;
-				t = q + 1;
-			}
-			q++;
+	p = q;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == 0 || isdigit((unsigned char)*p) || *p == '-' || *p == '+' ||
+	    *p == '\n' || *p == '\r')
+		return;
+	for (i = 0; i < 63 && p[i] && p[i] != ' ' && p[i] != '\t' &&
+	    p[i] != '\n' && p[i] != '\r'; i++)
+		nm[i] = p[i];
+	nm[i] = 0;
+	i = acc_find(nm);
+	if (i < 0) {
+		if (nacc >= MAXACC) {
+			fprintf(stderr, "cc2.python: too many static objects accessed\n");
+			exit(1);
 		}
-		if (t != q) last = t;
+		{
+			unsigned h = stat_hash(nm) & (ACCHASH - 1);
+			snprintf(acc[nacc].name, sizeof acc[0].name, "%s", nm);
+			acc[nacc].w = -1;
+			acc[nacc].gty = 0;
+			while (acc_hidx[h])
+				h = (h + 1) & (ACCHASH - 1);
+			acc_hidx[h] = nacc + 1;
+			i = nacc++;
+		}
 	}
-	{
-		int i = 0;
-		while (*last && *last != ' ' && *last != '\t' &&
-		    *last != '\n' && *last != '\r' && i < 63)
-			nm[i++] = *last++;
-		nm[i] = 0;
-	}
-	if (nm[0] == 0 || isdigit((unsigned char)nm[0]) || nm[0] == '-')
-		return;
-	if (acc_find(nm) >= 0)
-		return;                         /* ширина -- по первому обращению */
-	if (nacc >= MAXACC) {
-		fprintf(stderr, "cc2.python: too many static objects accessed\n");
-		exit(1);
-	}
-	{
-		unsigned h = stat_hash(nm) & (ACCHASH - 1);
-		snprintf(acc[nacc].name, sizeof acc[0].name, "%s", nm);
-		acc[nacc].w = objbytes(op == 2 ? ty : deref_ty(ty));
-		while (acc_hidx[h])
-			h = (h + 1) & (ACCHASH - 1);
-		acc_hidx[h] = nacc + 1;
-		nacc++;
-	}
+	/* ширина -- по первому обращению без атрибутов (с ними -- структуры,
+	 * их ширина директив данных берётся по умолчанию, как раньше) */
+	if (acc[i].w < 0 && !strstr(p, " + "))
+		acc[i].w = objbytes(op == 2 ? ty : deref_ty(ty));
+	gp_note(i, op, ty, val);
 }
 
 /* следующий восьмеричный байт из ".byte 141,142,0"; -1 -- конец */
@@ -645,6 +657,11 @@ static void measure_statics(void)
 				sobj[cur].size = d.val;
 			break;
 		case D_WORD:
+			if (d.sym[0]) {         /* адрес имени в данных */
+				int ai = acc_find(d.sym);
+				if (ai >= 0)
+					acc[ai].gty = -1;
+			}
 			if (cur < 0) break;
 			sobj[cur].off += d.width ? d.width :
 			    (d.sym[0] ? acc_width(d.sym) : acc_width(sobj[cur].name));
@@ -680,6 +697,80 @@ static void measure_statics(void)
 }
 
 /* проход 2: значения в HEAP (после присвоения адресов) */
+static int gpromoted(const char *name)
+{
+	int i;
+	if (noglobals || gp_off)
+		return 0;
+	i = acc_find(name);
+	return i >= 0 && acc[i].gty > 0;
+}
+
+static void gp_note(int i, int op, int ty, long long val)
+{
+	int b;
+	if (acc[i].gty < 0)
+		return;
+	if (op == 4) {                  /* адрес объекта */
+		acc[i].gty = -1;
+		return;
+	}
+	b = tybase(ty);
+	if (val != 0 ||
+	    !(is_pointer(ty) || b == T_DOUBLE || b == T_LDOUBLE ||
+	      (tybits(ty) > 0 && tybits(ty) <= 64 && b != T_FLOAT))) {
+		acc[i].gty = -1;
+		return;
+	}
+	if (acc[i].gty == 0)
+		acc[i].gty = ty + 1;
+	else if (acc[i].gty != ty + 1)
+		acc[i].gty = -1;
+}
+
+/* после measure_statics: только известная статика, не функции */
+static void gp_analyze(void)
+{
+	int i;
+	for (i = 0; i < nacc; i++)
+		if (acc[i].gty > 0 &&
+		    (stat_find(acc[i].name) < 0 || is_defined_fn(acc[i].name)))
+			acc[i].gty = -1;
+}
+
+/* начальные значения перенесённых в Питон глобалов -- из HEAP */
+static void gp_init(void)
+{
+	int i;
+	Node nd;
+	for (i = 0; i < nacc; i++) {
+		if (noglobals || acc[i].gty <= 0)
+			continue;
+		memset(&nd, 0, sizeof nd);
+		nd.op = 2;
+		nd.ty = acc[i].gty - 1;
+		snprintf(nd.name, sizeof nd.name, "%s", acc[i].name);
+		printf("G%s = ", acc[i].name);
+		gp_off = 1;
+		emit_expr(&nd, nd.ty);
+		gp_off = 0;
+		putchar('\n');
+	}
+}
+
+/* записываемые функцией глобалы: объявление global */
+static char gp_wr[MAXACC];
+static void gp_scanwr(Node *n)
+{
+	if (!n)
+		return;
+	if (n->op == 49 && n->l && n->l->op == 2 && gpromoted(n->l->name))
+		gp_wr[acc_find(n->l->name)] = 1;
+	gp_scanwr(n->l);
+	if (is_binary(n->op))
+		gp_scanwr(n->r);
+}
+
 static void emit_statics(void)
 {
 	struct dline d;
@@ -709,8 +800,11 @@ static void emit_statics(void)
 						t = fn_id(d.sym);
 					printf("_st%d(HEAP, %lld, %lld)\n", w, a, t);
 				} else {
-					printf("_st%d(HEAP, %lld, %lld)\n", w, a,
-					    d.val);
+					/* отрицательное -- в беззнаковое той же ширины */
+					unsigned long long v = (unsigned long long)d.val;
+					if (w < 8)
+						v &= (1ULL << (8 * w)) - 1;
+					printf("_st%d(HEAP, %lld, %llu)\n", w, a, v);
 				}
 				sobj[cur].off += w;
 				break;
@@ -1136,6 +1230,12 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
 	char L = vletter(ty, 1);
 
+	if (lhs->op == 2 && gpromoted(lhs->name)) {
+		printf("G%s = ", lhs->name);
+		emit_wrapped(rhs, ty);
+		return;
+	}
+
 	if (!noviews && L) {
 		/* VIEW[INDEX] = значение (маска -- как у _stN) */
 		int ak = AK_EXPR;
@@ -1368,6 +1468,8 @@ static int inrange(Node *r, int ty)
 		    is_defined_fn(r->l->name);
 	case 8:         /* TEMP того же типа: завёрнут при своём присваивании */
 		return r->ty == ty;
+	case 2:         /* глобал в Питоне: тоже */
+		return r->ty == ty && gpromoted(r->name);
 	case 23:        /* загрузка из памяти; параметр в переменной -- нет */
 		if (r->ty != ty)
 			return 0;
@@ -1497,6 +1599,10 @@ static void emit_expr(Node *n, int ty)
 	case 2: {                               /* статический объект: по адресу */
 		long long a = static_addr(n->name);
 		int k;
+		if (gpromoted(n->name)) {
+			printf("G%s", n->name);
+			return;
+		}
 		if (a >= 0 && is_sou(n->ty)) {          /* структура: её адрес */
 			printf("%lld", a + (long long)n->val);
 			return;
@@ -1647,6 +1753,12 @@ static void emit_expr(Node *n, int ty)
 		return;
 	}
 	case 49: {                              /* ASSIGN внутри выражения */
+		if (n->l && n->l->op == 2 && gpromoted(n->l->name)) {
+			printf("(G%s := ", n->l->name);
+			emit_wrapped(n->r, n->l->ty);
+			putchar(')');
+			return;
+		}
 		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
 		    (n->l->op == 8 && memtemp(n->l) >= 0))) {
 			int ty2 = n->l->ty;
@@ -2744,6 +2856,8 @@ int main(int argc, char **argv)
 			sstats = 1;
 		else if (strcmp(argv[1], "-noviews") == 0)
 			noviews = 1;
+		else if (strcmp(argv[1], "-noglobals") == 0)
+			noglobals = 1;          /* вся статика в HEAP */
 		else
 			break;
 		argv++;
@@ -2776,6 +2890,7 @@ int main(int argc, char **argv)
 		}
 	}
 	measure_statics();
+	gp_analyze();
 
 	emit_runtime();
 
@@ -2900,6 +3015,21 @@ int main(int argc, char **argv)
 			for (k = 0; k < np; k++)
 				printf("%sp%d", k ? ", " : "", poff[k]);
 			printf("):\n");
+			{
+				int first = 1;
+				memset(gp_wr, 0, nacc);
+				for (k = 0; k < nitems; k++)
+					if (items[k].kind == 0)
+						gp_scanwr(items[k].n);
+				for (k = 0; k < nacc; k++)
+					if (gp_wr[k]) {
+						printf(first ? "    global G%s" : ", G%s",
+						    acc[k].name);
+						first = 0;
+					}
+				if (!first)
+					putchar('\n');
+			}
 			if (hasframe) {
 				printf("    global SP\n");
 				/* кадр в сырой памяти: локалы ниже fb, параметры выше */
@@ -2991,6 +3121,7 @@ int main(int argc, char **argv)
 	printf("HP = SP + (1 << 22)\n");
 	printf("_reserve(HP)                  # статика + стек\n");
 	emit_statics();
+	gp_init();
 	/* таблица указателей на функции -- после статики: её данные тоже
 	 * могут добавить внешние функции */
 	{
