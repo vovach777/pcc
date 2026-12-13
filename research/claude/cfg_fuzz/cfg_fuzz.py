@@ -11,6 +11,7 @@
 """
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,7 @@ def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 200
     seed0 = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     bad = 0
+    tails = 0           # сколько общих хвостов ушло в "if pc == e" (покрытие)
     with tempfile.TemporaryDirectory(prefix="cfgfuzz_") as w:
         for s in range(seed0, seed0 + n):
             src = program(s)
@@ -191,8 +193,13 @@ def main():
                 print("cc0 failed", s, r0.stderr.decode()[:300])
                 bad += 1
                 continue
-            for flag in ([], ["-nostruct"]):
-                py = run([CC2, *flag, ir]).stdout
+            for flag in ([], ["-nosharedtail"], ["-nostruct"]):
+                cp = run([CC2, "-stats", *flag, ir])
+                py = cp.stdout
+                if not flag:
+                    m = re.search(rb"\xd0\xbe\xd0\xb1\xd1\x89\xd0\xb8\xd1\x85 \xd1\x85\xd0\xb2\xd0\xbe\xd1\x81\xd1\x82\xd0\xbe\xd0\xb2 (\d+)", cp.stderr)
+                    if m:
+                        tails += int(m.group(1))
                 pf = os.path.join(w, "p.py")
                 open(pf, "wb").write(py)
                 try:
@@ -202,12 +209,12 @@ def main():
                     gout, grc, gerr = b"", -1, b"timeout"
                 if gout != ref or grc:
                     bad += 1
-                    keep = os.path.join(HERE, f"fail_{s}{'_nostruct' if flag else ''}.c")
+                    keep = os.path.join(HERE, f"fail_{s}{flag[0].replace('-', '_') if flag else ''}.c")
                     open(keep, "w").write(src)
                     print(f"seed {s} {flag or 'struct'}: MISMATCH -> {keep}",
                           gerr.decode()[-300:])
                     break
-    print(f"cfg_fuzz: {n} programs, bad={bad}")
+    print(f"cfg_fuzz: {n} programs, bad={bad}, shared tails={tails}")
     return 1 if bad else 0
 
 

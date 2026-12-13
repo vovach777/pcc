@@ -15,6 +15,9 @@
  * Отрицание условия -- всегда "not (...)": на NaN !(a < b) != (a >= b).
  */
 
+static int s_stat_tails;        /* общих хвостов через "if pc == e" */
+static int nosharedtail;        /* -nosharedtail: такие хвосты -- диспетчером */
+
 /* ---------- блоки ---------- */
 
 enum { TR_NONE, TR_RET, TR_GOTO, TR_BR };
@@ -445,9 +448,35 @@ struct sctx {
 	sword *stop;
 	int cont, brk;
 	int disp;       /* 1 -- выход через "pc = X; break" */
+	sword *flag;    /* стопы, при выходе в которые ставится pc = X (общий
+	                 * хвост ветвей: после if -- "if pc == X: хвост") */
 };
 
 static int s_in(sword *s, int b) { return b >= 0 && b < nsb && SHAS(s, b); }
+
+static int s_flagged(struct sctx *cx, int v)
+{
+	return cx->flag && v >= 0 && v < nsb && SHAS(cx->flag, v);
+}
+
+/* выход в стоп: провал; помеченный -- сперва pc = X */
+static void s_stop_exit(int v, struct sctx *cx, struct slist *out)
+{
+	if (s_flagged(cx, v))
+		sl_simple(out, SN_SETPC, v);
+}
+
+/* стопы среди v[0..n): допустим один непомеченный (в него -- провал с
+ * любым pc), помеченные различает pc, который уже выставлен */
+static int s_stops_ok(int *v, int n, struct sctx *cx)
+{
+	int i, plain = 0;
+	for (i = 0; i < n; i++)
+		if (s_in(cx->stop, v[i]) && !s_flagged(cx, v[i]))
+			plain++;
+	return plain <= 1;
+}
+
 
 static void s_region(int entry, sword *nodes, struct sctx *cx, struct slist *out);
 static void s_dispatcher(sword *nodes, int *xo, int nxo, struct sctx *cx, struct slist *out);
@@ -455,8 +484,10 @@ static void s_dispatcher(sword *nodes, int *xo, int nxo, struct sctx *cx, struct
 /* переход за пределы региона (не в узел nodes) */
 static void s_jump_out(int v, struct sctx *cx, struct slist *out)
 {
-	if (s_in(cx->stop, v))
+	if (s_in(cx->stop, v)) {
+		s_stop_exit(v, cx, out);
 		return;
+	}
 	if (v == cx->cont) { sl_simple(out, SN_CONT, 0); return; }
 	if (v == cx->brk) { sl_simple(out, SN_BREAK, 0); return; }
 	if (s_inl_ret(v)) { sl_ret(out, v); return; }
@@ -493,7 +524,58 @@ static int s_branch(int c, int t, int f, sword *rem, struct sctx *cx,
 	if (sfail) return 0;
 	for (w = 0; w < snw; w++) sh[w] &= fr[w];
 	if (!set_empty(sh) && (set_count(sh) > 4 || s_has_cycle(sh))) {
-		/* общий хвост большой или с циклом: локальный диспетчер */
+		/* общий хвост с одним входом e: ветви -- до e (там pc = e) или до
+		 * слияния, потом "if pc == e: хвост", дальше -- слияние */
+		int e = -1, u, ne = 0;
+		for (u = 0; u < nsb && ne < 2; u++) {
+			int s2[2], k2, j;
+			if (!sb[u].alive || SHAS(sh, u)) continue;
+			k2 = s_nsucc(u, s2);
+			for (j = 0; j < k2; j++)
+				if (s_in(sh, s2[j]) && s2[j] != e) { e = s2[j]; ne++; }
+		}
+		if (ne == 1 && !nosharedtail) {
+			sword *fl2, *st3, *tr2, *fr2;
+			struct slist el, tlist, flist;
+			int x;
+			fl2 = cx->flag ? set_copy(cx->flag) : set_new();
+			st3 = set_copy(stop2);
+			tr2 = set_copy(tr);
+			fr2 = set_copy(fr);
+			if (sfail) return 0;
+			SADD(fl2, e);
+			SADD(st3, e);
+			for (w = 0; w < snw; w++) { tr2[w] &= ~sh[w]; fr2[w] &= ~sh[w]; }
+			bx.cont = cx->cont; bx.brk = cx->brk; bx.disp = cx->disp;
+			bx.stop = st3; bx.flag = fl2;
+			sl_simple(out, SN_SETPC, -1);   /* старое pc не должно совпасть с e */
+			sl_init(&tlist); sl_init(&flist);
+			if (!s_in(st3, t)) s_region(t, tr2, &bx, &tlist);
+			else s_stop_exit(t, &bx, &tlist);
+			if (!s_in(st3, f)) s_region(f, fr2, &bx, &flist);
+			else s_stop_exit(f, &bx, &flist);
+			sl_if(out, c, &tlist, &flist);
+			/* хвост: стопы -- внешние и слияние, пометки -- внешние */
+			bx.stop = stop2; bx.flag = cx->flag;
+			sl_init(&el);
+			s_region(e, sh, &bx, &el);
+			if (sfail) return 0;
+			x = sn_new(SN_PCIF);
+			if (sfail) return 0;
+			sn[x].v = e;
+			sn[x].a = el.h;
+			sl_add(out, x);
+			s_stat_tails++;
+			if (m < 0) return 0;
+			*rest = set_copy(rem);
+			if (sfail) return 0;
+			for (w = 0; w < snw; w++) (*rest)[w] &= ~(tr[w] | fr[w]);
+			*merge = m;
+			return 1;
+		}
+	}
+	if (!set_empty(sh) && (set_count(sh) > 4 || s_has_cycle(sh))) {
+		/* общий хвост с несколькими входами: локальный диспетчер */
 		int x = sn_new(SN_SETPCC);
 		if (sfail) return 0;
 		sn[x].c = c; sn[x].v = t; sn[x].v2 = f;
@@ -503,12 +585,16 @@ static int s_branch(int c, int t, int f, sword *rem, struct sctx *cx,
 	}
 	/* поля по одному: присваивание структур pcc под питон пока не копирует */
 	bx.cont = cx->cont; bx.brk = cx->brk; bx.disp = cx->disp;
-	bx.stop = stop2;
+	bx.stop = stop2; bx.flag = cx->flag;
 	sl_init(&tl); sl_init(&fl);
 	if (!s_in(stop2, t))
 		s_region(t, tr, &bx, &tl);
+	else
+		s_stop_exit(t, &bx, &tl);
 	if (!s_in(stop2, f))
 		s_region(f, fr, &bx, &fl);
+	else
+		s_stop_exit(f, &bx, &fl);
 	sl_if(out, c, &tl, &fl);
 	if (m < 0) return 0;
 	*rest = set_copy(rem);
@@ -531,7 +617,7 @@ static void s_loop_body(int h, sword *lnodes, int exit1, int disp, struct slist 
 	if (sfail) return;
 	SDEL(inner, h);
 	SADD(stop, h);
-	cx.stop = stop; cx.cont = h; cx.brk = exit1; cx.disp = disp;
+	cx.stop = stop; cx.cont = h; cx.brk = exit1; cx.disp = disp; cx.flag = NULL;
 	sl_stmts(out, h);
 	if (b->term == TR_RET) {
 		sl_simple(out, SN_RET, 0);
@@ -570,7 +656,8 @@ static void s_multi_entry(int *ex, int nex, sword *nodes, struct sctx *cx, struc
 		if (s_in(nodes, ex[i])) inside = 1;
 		if (s_in(cx->stop, ex[i])) nstop++;
 	}
-	if (nstop > 1) { sfail = 1; return; }
+	(void)nstop;
+	if (!s_stops_ok(ex, nex, cx)) { sfail = 1; return; }
 	if (!inside) {
 		for (i = 0; i < nex && !sfail; i++) {
 			struct slist body;
@@ -665,10 +752,8 @@ static void s_dispatcher(sword *nodes, int *xo, int nxo, struct sctx *cx, struct
 	sl_add(out, lp);
 	/* выходы диспетчера: в точку слияния -- провал, иначе явно */
 	{
-		int i, nstop = 0;
-		for (i = 0; i < nouts; i++)
-			if (s_in(cx->stop, outs[i])) nstop++;
-		if (nstop > 1) { sfail = 1; free(outs); return; }
+		int i;
+		if (!s_stops_ok(outs, nouts, cx)) { sfail = 1; free(outs); return; }
 		for (i = 0; i < nouts && !sfail; i++) {
 			struct slist body;
 			int x;
@@ -714,7 +799,7 @@ static void s_region(int cur, sword *nodes, struct sctx *cx, struct slist *out)
 		sword *sub;
 		int u, nback = 0, w;
 		struct sblk *b;
-		if (s_in(cx->stop, cur)) return;
+		if (s_in(cx->stop, cur)) { s_stop_exit(cur, cx, out); return; }
 		if (cur == cx->cont) { sl_simple(out, SN_CONT, 0); return; }
 		if (cur == cx->brk) { sl_simple(out, SN_BREAK, 0); return; }
 		if (!s_in(nd, cur)) { s_jump_out(cur, cx, out); return; }
@@ -1456,7 +1541,7 @@ static int emit_structured(int retlbl, int hasframe, int frame)
 	if (sfail) goto out;
 	for (i = 0; i < nsb; i++)
 		if (sb[i].alive) SADD(all, i);
-	cx.stop = stop; cx.cont = -1; cx.brk = -1; cx.disp = 0;
+	cx.stop = stop; cx.cont = -1; cx.brk = -1; cx.disp = 0; cx.flag = NULL;
 	sl_init(&body);
 	s_region(sentry, all, &cx, &body);
 	if (sfail) goto out;
