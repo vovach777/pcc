@@ -938,6 +938,139 @@ static void w_close(int b)
 		printf(") - (1 << %d))", b - 1);
 }
 
+/*
+ * Память через представления memoryview (подход cpyast): на каждый формат --
+ * по представлению на каждый сдвиг адреса по модулю размера (_VI = [_VI0,
+ * _VI1, _VI2, _VI3] и т.д.), невыровненный адрес -- представление со
+ * сдвигом a & (n-1), индекс a >> log2(n). Сдвиг, известный при компиляции
+ * (статика, кадр fb -- по 16, константы, i << k), -- сразу _VIk[a >> 2];
+ * иначе _VI[(qa := a) & 3][qa >> 2]. Если в адресе есть вызов (он может
+ * нарастить кучу и пересобрать представления) -- только вторая форма:
+ * список _VI берётся до вычисления адреса, но индексируется после.
+ */
+enum { AK_CONST, AK_FB, AK_EXPR };
+static int noviews;             /* -noviews: прежние _ld/_st через struct */
+
+static int has_call(Node *n)
+{
+	if (!n) return 0;
+	if (n->op >= 41 && n->op <= 46) return 1;
+	if (is_leaf(n->op)) return 0;
+	return has_call(n->l) || (is_binary(n->op) && has_call(n->r));
+}
+
+/* модуль m (степень двойки, <= 16) и остаток r адреса, известные статически */
+static void aln(Node *n, int *m, long long *r)
+{
+	int m1, m2;
+	long long r1, r2;
+	*m = 1; *r = 0;
+	if (!n) return;
+	switch (n->op) {
+	case 4:
+		if (!n->name[0]) { *m = 16; *r = n->val & 15; }
+		else {
+			long long a = static_addr(n->name);
+			if (a >= 0) { *m = 16; *r = (a + n->val) & 15; }
+		}
+		return;
+	case 6:
+		if (n->rval == 5) { *m = 16; *r = 0; }     /* fb выровнен по 16 */
+		return;
+	case 10: case 11:
+		aln(n->l, &m1, &r1);
+		aln(n->r, &m2, &r2);
+		*m = m1 < m2 ? m1 : m2;
+		*r = (n->op == 10 ? r1 + r2 : r1 - r2) & (*m - 1);
+		return;
+	case 18:                                /* x << k */
+		if (n->r && n->r->op == 4 && !n->r->name[0] && n->r->val >= 0 && n->r->val < 8) {
+			aln(n->l, &m1, &r1);
+			*m = m1 << n->r->val;
+			if (*m > 16) *m = 16;
+			*r = (r1 << n->r->val) & (*m - 1);
+		}
+		return;
+	case 14:                                /* x * c */
+		if (n->r && n->r->op == 4 && !n->r->name[0] && n->r->val > 0) {
+			long long c = n->r->val, lo = c & -c;
+			aln(n->l, &m1, &r1);
+			*m = (int)(m1 * lo > 16 ? 16 : m1 * lo);
+			*r = (r1 * c) & (*m - 1);
+		}
+		return;
+	}
+}
+
+/* буква формата представления; 0 -- нет (16 байт) */
+static char vletter(int ty, int store)
+{
+	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+	if (is_pointer(ty)) return 'Q';
+	if (base == T_FLOAT) return 'f';
+	if (base == T_DOUBLE || base == T_LDOUBLE) return 'd';
+	if (n == 16) return 0;
+	if (store || is_unsigned(ty) || b != 8 * n)
+		return n == 1 ? 'B' : n == 2 ? 'H' : n == 4 ? 'I' : 'Q';
+	return n == 1 ? 'b' : n == 2 ? 'h' : n == 4 ? 'i' : 'q';
+}
+
+static void print_addr(int ak, long long av, Node *ae, int ty)
+{
+	if (ak == AK_CONST) printf("%lld", av);
+	else if (ak == AK_FB) printf("fb-%lld", av);
+	else emit_expr(ae, ae ? ae->ty : ty);
+}
+
+/* обращение к объекту типа ty по адресу: печатает "VIEW[INDEX]" */
+static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
+{
+	int sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : 3, m;
+	long long r;
+	if (L == 'B') {                         /* байт без знака -- сам HEAP */
+		printf("HEAP[");
+		print_addr(ak, av, ae, ty);
+		putchar(']');
+		return;
+	}
+	if (ak == AK_CONST) { m = 16; r = av & 15; }
+	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
+	else aln(ae, &m, &r);
+	if (n == 1 || (m >= n && !(ak == AK_EXPR && has_call(ae)))) {
+		printf("_V%c%d[", L, (int)(r & (n - 1)));
+		if (ak == AK_CONST) printf("%lld", av >> sh);
+		else {
+			if (sh) putchar('(');
+			print_addr(ak, av, ae, ty);
+			if (sh) printf(") >> %d", sh);
+		}
+		putchar(']');
+		return;
+	}
+	{
+		int q = ++qnum;
+		printf("_V%c[(qa%d := ", L, q);
+		print_addr(ak, av, ae, ty);
+		printf(") & %d][qa%d >> %d]", n - 1, q, sh);
+	}
+}
+
+/* чтение: 1 -- выведено, 0 -- нет представления (16 байт / -noviews) */
+static int emit_vload(int ty, int ak, long long av, Node *ae)
+{
+	char L = vletter(ty, 0);
+	int n = objbytes(ty), b = tybits(ty);
+	if (noviews || !L) return 0;
+	if (!is_pointer(ty) && !is_float(ty) && !is_unsigned(ty) && b != 8 * n) {
+		w_open();
+		emit_vref(L, n, ak, av, ae, ty);
+		w_close(b);
+		return 1;
+	}
+	emit_vref(L, n, ak, av, ae, ty);
+	return 1;
+}
+
 /* префикс чтения объекта типа ty из HEAP по адресу.
  * Возвращает вид суффикса: 0 = ")", 1 = ")[0]", 2 = ")[0], b)". */
 static int emit_load_pre(int ty)
@@ -972,6 +1105,39 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 	long long off;
 	int ty = lhs->ty;
 	int n = objbytes(ty), b = tybits(ty), base = tybase(ty);
+	char L = vletter(ty, 1);
+
+	if (!noviews && L) {
+		/* VIEW[INDEX] = значение (маска -- как у _stN) */
+		int ak = AK_EXPR;
+		long long av = 0;
+		Node *ae = NULL;
+		if (lhs->op == 2) {
+			av = static_addr(lhs->name);
+			if (av < 0) {
+				fprintf(stderr, "cc2.python: unknown static object '%s'\n",
+				    lhs->name);
+				exit(1);
+			}
+			av += (long long)lhs->val;
+			ak = AK_CONST;
+		} else if (lhs->op == 8) {
+			ak = AK_FB; av = mtoff[memtemp(lhs)];
+		} else if (slotoff(lhs, &off)) {
+			ak = AK_FB; av = off;
+		} else
+			ae = lhs->l;
+		emit_vref(L, n, ak, av, ae, ty);
+		printf(" = ");
+		if (!is_float(ty)) putchar('(');
+		emit_expr(rhs, rty);
+		if (!is_float(ty)) {
+			printf(") & ");
+			if (is_pointer(ty)) printf("0xffffffffffffffff");
+			else emit_mask(b);
+		}
+		return;
+	}
 
 	if (is_pointer(ty)) printf("_st8(HEAP, ");
 	else if (base == T_FLOAT) printf("_stf(HEAP, ");
@@ -1213,6 +1379,8 @@ static void emit_expr(Node *n, int ty)
 			    n->name);
 			exit(1);
 		}
+		if (emit_vload(n->ty, AK_CONST, a + (long long)n->val, NULL))
+			return;
 		k = emit_load_pre(n->ty);
 		printf("%lld", a + (long long)n->val);
 		emit_load_post(n->ty, k);
@@ -1225,6 +1393,8 @@ static void emit_expr(Node *n, int ty)
 			return;
 		}
 		/* TEMP со взятым адресом: в слоте кадра */
+		if (emit_vload(n->ty, AK_FB, mtoff[m], NULL))
+			return;
 		k = emit_load_pre(n->ty);
 		printf("fb-%d", mtoff[m]);
 		emit_load_post(n->ty, k);
@@ -1261,6 +1431,9 @@ static void emit_expr(Node *n, int ty)
 				return;
 			}
 		}
+		if (slotoff(n, &off) ? emit_vload(ty2, AK_FB, off, NULL)
+		    : emit_vload(ty2, AK_EXPR, 0, n->l))
+			return;
 		k = emit_load_pre(ty2);
 		if (slotoff(n, &off)) printf("fb-%lld", off);
 		else emit_expr(n->l, n->l ? n->l->ty : ty2);
@@ -1935,9 +2108,45 @@ static void emit_runtime(void)
 	 * как extend(bytearray(d)). mmap не используем: в песочницах он
 	 * эмулируется и выделяет память сразу. */
 	printf("HEAP = bytearray(1 << 20)     # общая куча: статика, кадры, malloc\n");
-	printf("def _reserve(n):\n"
+	/* представления memoryview тип x сдвиг (подход cpyast): _VI = [_VI0.._VI3]
+	 * и т.д.; пока они есть, bytearray не растёт -- при росте отпускаются и
+	 * строятся заново, рост x1.5 (иначе пересборка на каждый malloc) */
+	printf("_VSPEC = (('b', 1), ('H', 2), ('h', 2), ('I', 4), ('i', 4), ('f', 4),\n"
+	       "          ('Q', 8), ('q', 8), ('d', 8))\n"
+	       "_VL = {f: [] for f, _ in _VSPEC}\n"
+	       "_Vb, _VH, _Vh, _VI, _Vi, _Vf, _VQ, _Vq, _Vd = (_VL[f] for f, _ in _VSPEC)\n"
+	       "_VHOLD = []\n"
+	       "def _vbuild():\n"
+	       "    base = memoryview(HEAP)\n"
+	       "    n = len(HEAP)\n"
+	       "    g = globals()\n"
+	       "    _VHOLD.append(base)\n"
+	       "    for f, sz in _VSPEC:\n"
+	       "        lst = _VL[f]\n"
+	       "        lst.clear()\n"
+	       "        for k in range(sz):\n"
+	       "            sl = base[k:k + ((n - k) // sz) * sz]\n"
+	       "            cv = sl.cast(f)\n"
+	       "            _VHOLD.append(sl)\n"
+	       "            _VHOLD.append(cv)\n"
+	       "            lst.append(cv)\n"
+	       "            g['_V%%s%%d' %% (f, k)] = cv\n"
+	       "def _vrelease():\n"
+	       "    g = globals()\n"
+	       "    for f, sz in _VSPEC:\n"
+	       "        _VL[f].clear()\n"
+	       "        for k in range(sz):\n"
+	       "            g.pop('_V%%s%%d' %% (f, k), None)\n"
+	       "    for mv in reversed(_VHOLD):\n"
+	       "        mv.release()\n"
+	       "    _VHOLD.clear()\n"
+	       "def _reserve(n):\n"
 	       "    if n > len(HEAP):\n"
-	       "        HEAP.extend(bytes(n - len(HEAP)))\n");
+	       "        m = len(HEAP) * 3 // 2\n"
+	       "        _vrelease()\n"
+	       "        HEAP.extend(bytes((n if n > m else m) - len(HEAP)))\n"
+	       "        _vbuild()\n"
+	       "_vbuild()\n");
 	printf("_asz = {}                    # размер выданного блока: free/realloc\n");
 	printf("_bins = {}                   # освобождённые блоки по размеру\n");
 	printf("def _alloc(n):\n"
@@ -2375,6 +2584,8 @@ int main(int argc, char **argv)
 			nostruct = 1;           /* прежний диспетчер pc везде */
 		else if (strcmp(argv[1], "-stats") == 0)
 			sstats = 1;
+		else if (strcmp(argv[1], "-noviews") == 0)
+			noviews = 1;
 		else
 			break;
 		argv++;
@@ -2480,13 +2691,14 @@ int main(int argc, char **argv)
 					if (e > psize)
 						psize = e;
 				}
-			psize = (psize + 7) & ~7;
+			psize = (psize + 15) & ~15;     /* fb выровнен по 16 */
 			/* временные со взятым адресом -- слоты ниже локалов */
 			nmt = 0;
 			for (k = 0; k < nitems; k++)
 				if (items[k].kind == 0)
 					scanmemtemps(items[k].n, (autos + 15) & ~15);
 			frame = nmt ? ((autos + 15) & ~15) + 16 * nmt : autos;
+			frame = (frame + 15) & ~15;
 			/* кадр нужен, только если к нему обращаются: под -xtemps
 			 * у функции без массивов и взятых адресов его нет */
 			hasframe = psize > 0 || nmt > 0;
