@@ -28,6 +28,7 @@ enum { T_VOID = 0, T_BOOL = 1, T_CHAR, T_UCHAR, T_SHORT, T_USHORT,
 
 typedef struct Node {
 	int op, ty;
+	int fpswap;         /* ATTR_FP_SWAPPED: фронтенд обратил сравнение (NaN!) */
 	long long val, rval;
 	char name[256];
 	struct Node *l, *r;
@@ -183,6 +184,32 @@ static Node *parse_node(void)
 	n = &pool[npool++];
 	memset(n, 0, sizeof(*n));
 	n->op = op; n->ty = ty;
+	/* атрибуты узла: " + атип размер арг... ". ATTR_FP_SWAPPED (1) с
+	 * аргументом 1 -- andorbr обратил сравнение (LT -> GE для ветки "иначе");
+	 * для float это неверно на NaN, emit_expr пишет not (исходное). */
+	{
+		/* атрибуты подряд: атип размер арг1..аргN атип размер ... */
+		char *a = strstr(p, " + ");
+		if (a) {
+			a += 3;
+			for (;;) {
+				long at, sz, i, a0 = 0;
+				at = strtol(a, &save, 10);
+				if (save == a) break;
+				a = save;
+				sz = strtol(a, &save, 10);
+				if (save == a) break;
+				a = save;
+				for (i = 0; i < sz; i++) {
+					long v = strtol(a, &save, 10);
+					if (i == 0) a0 = v;
+					a = save;
+				}
+				if (at == 1 && a0 == 1)
+					n->fpswap = 1;
+			}
+		}
+	}
 	if (is_leaf(op)) {
 		while (*p == ' ') p++;
 		if (isdigit((unsigned char)*p) || *p == '-') {
@@ -1288,6 +1315,17 @@ static void emit_expr(Node *n, int ty)
 		 * беззнаковое -- без маски) */
 		if (is_compare(n->op) && n->l)
 			ty = n->l->ty;
+		/* обращённое фронтендом float-сравнение: !(a < b) != (a >= b) на NaN */
+		if (is_compare(n->op) && n->fpswap && is_float(ty) &&
+		    n->op >= 27 && n->op <= 30) {
+			static const char *inv[] = { ">", ">=", "<", "<=" };   /* LE LT GE GT */
+			printf("(not (");
+			emit_expr(n->l, ty);
+			printf(" %s ", inv[n->op - 27]);
+			emit_expr(n->r, ty);
+			printf("))");
+			return;
+		}
 		/* ULE..UGT (31..34) -- беззнаковое сравнение, даже если фронтенд
 		 * сузил операнды до знакового типа (int < 1UL -> UGE на int) */
 		uns = is_unsigned(ty) || (n->op >= 31 && n->op <= 34);
@@ -2010,6 +2048,12 @@ static void emit_runtime(void)
 	       "            return p\n"
 	       "        p += 1\n"
 	       "    return 0 if c else p\n"
+	       "def _strstr(h, n):\n"
+	       "    e = HEAP.find(0, n)\n"
+	       "    nd = bytes(HEAP[n:e])\n"
+	       "    z = HEAP.find(0, h)\n"
+	       "    i = HEAP.find(nd, h, z if z >= 0 else len(HEAP))\n"
+	       "    return 0 if i < 0 else i\n"
 	       "def _strcspn(p, setp):\n"
 	       "    i = 0\n"
 	       "    while HEAP[p+i]:\n"

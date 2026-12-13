@@ -4,6 +4,7 @@ int strlen(char *s);
 int strcmp(char *a, char *b);
 int strncmp(char *a, char *b, int n);
 char *strchr(char *s, int c);
+char *strstr(char *h, char *n);
 int strcspn(char *s, char *set);
 char *strdup(char *s);
 long strtol(char *s, char **endp, int base);
