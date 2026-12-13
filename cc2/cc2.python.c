@@ -267,6 +267,7 @@ static int deref_ty(int ty)
 }
 
 static void emit_expr(Node *n, int ty);
+static int qnum;         /* имена qaN/qbN для деления без tdiv/tmod */
 static int inrange(Node *r, int ty);
 static int objbytes(int ty);
 
@@ -914,6 +915,29 @@ static void emit_mask(int b)
 		putchar('f');
 }
 
+/* U(x, b) и W(x, b) прямо в выражении, без вызова функции:
+ * u_open/u_close -- ((x) & маска), w_open/w_close -- (((x) + 2^(b-1) & маска) - 2^(b-1)) */
+static void u_open(void) { printf("(("); }
+static void u_close(int b)
+{
+	printf(") & ");
+	emit_mask(b);
+	putchar(')');
+}
+static void w_open(void) { printf("((("); }
+static void w_close(int b)
+{
+	if (b < 64)
+		printf(") + 0x%llx & ", 1ULL << (b - 1));
+	else
+		printf(") + (1 << %d) & ", b - 1);
+	emit_mask(b);
+	if (b < 64)
+		printf(") - 0x%llx)", 1ULL << (b - 1));
+	else
+		printf(") - (1 << %d))", b - 1);
+}
+
 /* префикс чтения объекта типа ty из HEAP по адресу.
  * Возвращает вид суффикса: 0 = ")", 1 = ")[0]", 2 = ")[0], b)". */
 static int emit_load_pre(int ty)
@@ -931,13 +955,14 @@ static int emit_load_pre(int ty)
 	}
 	if (is_unsigned(ty)) { printf("_ld%d(HEAP, ", n); return 1; }
 	if (b == 8 * n) { printf("_lds%d(HEAP, ", n); return 1; }
-	printf("W(_ld%d(HEAP, ", n);
+	w_open();
+	printf("_ld%d(HEAP, ", n);
 	return 2;
 }
 static void emit_load_post(int ty, int k)
 {
 	if (k == 1) printf(")[0]");
-	else if (k == 2) printf(")[0], %d)", tybits(ty));
+	else if (k == 2) { printf(")[0]"); w_close(tybits(ty)); }
 	else printf(")");
 }
 
@@ -1260,9 +1285,9 @@ static void emit_expr(Node *n, int ty)
 			if (srcfloat)
 				emit_expr(n->l, n->l->ty);
 			else if (is_unsigned(sb)) {
-				printf("U(");
+				u_open();
 				emit_expr(n->l, n->l->ty);
-				printf(", %d)", tybits(n->l->ty));
+				u_close(tybits(n->l->ty));
 			} else
 				emit_expr(n->l, n->l->ty);
 			putchar(')');
@@ -1270,12 +1295,11 @@ static void emit_expr(Node *n, int ty)
 		}
 		if (sb == T_FLOAT || sb == T_DOUBLE || sb == T_LDOUBLE) {
 			/* float -> целое: усечение к нулю, потом заворот */
-			if (is_unsigned(tb))
-				printf("U(int(");
-			else
-				printf("W(int(");
+			if (is_unsigned(tb)) u_open(); else w_open();
+			printf("int(");
 			emit_expr(n->l, n->l->ty);
-			printf("), %d)", tybits(tty));
+			putchar(')');
+			if (is_unsigned(tb)) u_close(tybits(tty)); else w_close(tybits(tty));
 			return;
 		}
 		bits = tybits(tty);
@@ -1287,9 +1311,9 @@ static void emit_expr(Node *n, int ty)
 				emit_expr(n->l, n->l->ty);
 				return;
 			}
-			printf("U(");
+			u_open();
 			emit_expr(n->l, n->l ? n->l->ty : ty);
-			printf(", %d)", tybits(tty));
+			u_close(tybits(tty));
 			return;
 		}
 		/* знаковое -> более широкое знаковое: регистр уже bigint, тождество */
@@ -1297,9 +1321,9 @@ static void emit_expr(Node *n, int ty)
 			emit_expr(n->l, n->l ? n->l->ty : ty);
 			return;
 		}
-		printf("W(");
+		w_open();
 		emit_expr(n->l, n->l ? n->l->ty : ty);
-		printf(", %d)", bits);
+		w_close(bits);
 		return;
 	}
 	case 49: {                              /* ASSIGN внутри выражения */
@@ -1396,23 +1420,64 @@ static void emit_expr(Node *n, int ty)
 			return;
 		}
 		if (!is_float(ty) && !uns && (n->op == 12 || n->op == 13)) {
-			/* знаковое деление: как в C -- к нулю, а не вниз */
-			printf(n->op == 12 ? "tdiv(" : "tmod(");
-			emit_expr(n->l, ty);
-			printf(", ");
-			emit_expr(n->r, ty);
-			putchar(')');
+			/* знаковое деление: как в C -- к нулю, а не вниз.
+			 * Без вызова tdiv/tmod: делимое (и делитель) -- в
+			 * локальные qaN/qbN через :=, ветка по знаку. */
+			int q = ++qnum;
+			Node *dv = n->r;
+			if (dv && dv->op == 4 && !dv->name[0] && dv->val != 0 &&
+			    dv->val > -(1LL << 62) && dv->val < (1LL << 62)) {
+				long long c = dv->val < 0 ? -dv->val : dv->val;
+				int neg = dv->val < 0 && n->op == 12;
+				int pw = (c & (c - 1)) == 0, k = 0;
+				while (pw && (1LL << k) < c) k++;
+				if (neg) printf("(-");
+				printf("(qa%d", q);
+				if (n->op == 12) {
+					if (pw) printf(" >> %d", k); else printf(" // %lld", c);
+				} else {
+					if (pw) printf(" & %lld", c - 1); else printf(" %% %lld", c);
+				}
+				printf(" if (qa%d := ", q);
+				emit_expr(n->l, ty);
+				printf(") >= 0 else -(-qa%d", q);
+				if (n->op == 12) {
+					if (pw) printf(" >> %d", k); else printf(" // %lld", c);
+				} else {
+					if (pw) printf(" & %lld", c - 1); else printf(" %% %lld", c);
+				}
+				printf("))");
+				if (neg) putchar(')');
+				return;
+			}
+			/* делитель не константа: порядок вычисления операндов в C
+			 * не задан -- сначала делитель (b), потом делимое (a) */
+			if (n->op == 12) {
+				printf("(qa%d // qb%d if ((qb%d := ", q, q, q);
+				emit_expr(n->r, ty);
+				printf(") > 0) == ((qa%d := ", q);
+				emit_expr(n->l, ty);
+				printf(") >= 0) else -(-qa%d // qb%d))", q, q);
+			} else {
+				printf("(qa%d %% qb%d if (qb%d := abs(", q, q, q);
+				emit_expr(n->r, ty);
+				printf(")) >= 0 and (qa%d := ", q);
+				emit_expr(n->l, ty);
+				printf(") >= 0 else -(-qa%d %% qb%d))", q, q);
+			}
 			return;
 		}
 		if (uns && (is_compare(n->op) || n->op == 19 ||
 		    n->op == 12 || n->op == 13)) {
 			/* точка наблюдения: смотрят на биты значения -- приводим к N.
 			 * N берётся из типа самой операции. */
-			printf("U(");
+			u_open();
 			emit_expr(n->l, ty);
-			printf(", %d) %s U(", nb, n->op == 12 ? "//" : op);
+			u_close(nb);
+			printf(" %s ", n->op == 12 ? "//" : op);
+			u_open();
 			emit_expr(n->r, ty);
-			printf(", %d)", nb);
+			u_close(nb);
 			return;
 		}
 		/* остальные операции -- bigint без маски: она нужна только
@@ -1474,9 +1539,9 @@ static void emit_stmt(Node *n)
 		printf("if (");
 		/* логический контекст -- точка наблюдения для беззнакового */
 		if (n->l && is_unsigned(n->l->ty)) {
-			printf("U(");
+			u_open();
 			emit_expr(n->l, n->l->ty);
-			printf(", %d)", tybits(n->l->ty));
+			u_close(tybits(n->l->ty));
 		} else
 			emit_expr(n->l, n->l ? n->l->ty : 6);
 		printf("):\n");

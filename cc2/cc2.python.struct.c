@@ -1207,9 +1207,9 @@ static void s_emit_cond(int c)
 	case CK_LEAF: {
 		Node *n = cnd[c].n;
 		if (n->l && is_unsigned(n->l->ty)) {
-			printf("U(");
+			u_open();
 			emit_expr(n->l, n->l->ty);
-			printf(", %d)", tybits(n->l->ty));
+			u_close(tybits(n->l->ty));
 		} else
 			emit_expr(n->l, n->l ? n->l->ty : 6);
 		break;
