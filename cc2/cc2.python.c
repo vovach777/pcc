@@ -1405,11 +1405,13 @@ static void emit_expr(Node *n, int ty)
 	emit_expr(n->l, ty);
 }
 
+static int ind = 12;     /* отступ операторов: 12 в диспетчере, свой в структурном выводе */
+
 static void emit_stmt(Node *n)
 {
 	if (!n) return;
 	if (n->op == 49) {  /* ASSIGN */
-		pads(12);
+		pads(ind);
 		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
 		    (n->l->op == 8 && memtemp(n->l) >= 0))) {  /* запись в объект */
 			emit_mem_store(n->l, n->r, n->ty);
@@ -1439,14 +1441,14 @@ static void emit_stmt(Node *n)
 		return;
 	}
 	if (n->op == 54) {  /* GOTO */
-		pads(12);
+		pads(ind);
 		printf("pc = %lld\n", n->l ? n->l->val : n->rval);
-		pads(12);
+		pads(ind);
 		printf("continue\n");
 		return;
 	}
 	if (n->op == 35) {  /* CBRANCH: if cond goto label */
-		pads(12);
+		pads(ind);
 		printf("if (");
 		/* логический контекст -- точка наблюдения для беззнакового */
 		if (n->l && is_unsigned(n->l->ty)) {
@@ -1456,21 +1458,23 @@ static void emit_stmt(Node *n)
 		} else
 			emit_expr(n->l, n->l ? n->l->ty : 6);
 		printf("):\n");
-		pads(16);
+		pads(ind + 4);
 		printf("pc = %lld\n", n->rval ? n->rval :
 		       (n->r ? (n->r->name[0] ? strtoll(n->r->name, NULL, 10)
 					      : n->r->val) : 0));
-		pads(16);
+		pads(ind + 4);
 		printf("continue\n");
 		return;
 	}
 	/* значение без побочных эффектов -- не выдаём */
 	if (n->op == 4 || n->op == 8 || n->op == 6 || n->op == 2)
 		return;
-	pads(12);
+	pads(ind);
 	emit_expr(n, n->ty);
 	printf("\n");
 }
+
+#include "cc2.python.struct.c"
 
 /* Рантайм, вшиваемый в каждую сгенерированную программу. */
 /* BEGIN GENERATED CRT -- tools/gen_crt.py, не править руками */
@@ -2269,6 +2273,8 @@ static void emit_runtime(void)
 	       "    return len(ptrs), a\n");
 }
 
+static int nostruct, sstats;
+
 int main(int argc, char **argv)
 {
 	FILE *f;
@@ -2277,8 +2283,18 @@ int main(int argc, char **argv)
 	int retlbl = -1;
 	int have_main = 0;
 	int i, start;
+	while (argc > 2 && argv[1][0] == '-') {
+		if (strcmp(argv[1], "-nostruct") == 0)
+			nostruct = 1;           /* прежний диспетчер pc везде */
+		else if (strcmp(argv[1], "-stats") == 0)
+			sstats = 1;
+		else
+			break;
+		argv++;
+		argc--;
+	}
 	if (argc < 2) {
-		fprintf(stderr, "usage: cc2.python <ir-file>\n");
+		fprintf(stderr, "usage: cc2.python [-nostruct] [-stats] <ir-file>\n");
 		return 1;
 	}
 	f = fopen(argv[1], "r");
@@ -2409,10 +2425,17 @@ int main(int argc, char **argv)
 				emit_param_store(poff[k], pty[k]);
 				printf("\n");
 			}
-			printf("    pc = %d\n", nitems > 0 && items[0].kind == 1 ?
-			       items[0].label : 0);
-			printf("    while True:\n");
-			for (start = 0; start < nitems; ) {
+			/* структурный вывод; отказ -- прежний диспетчер pc */
+			if (!nostruct && emit_structured(retlbl, hasframe, frame))
+				start = nitems + 1;
+			else {
+				ind = 12;
+				printf("    pc = %d\n", nitems > 0 && items[0].kind == 1 ?
+				       items[0].label : 0);
+				printf("    while True:\n");
+				start = 0;
+			}
+			for (; start < nitems; ) {
 				int lab, j, next;
 				Node *lastgoto = NULL;
 				if (items[start].kind != 1) { start++; continue; }
@@ -2508,5 +2531,8 @@ int main(int argc, char **argv)
 		printf("        print(_r, file=_sys.stderr)\n");
 		printf("    _sys.exit(_r & 0xffffffff)\n");
 	}
+	if (sstats)
+		fprintf(stderr, "cc2.python: функций %d, без pc %d, с локальным pc %d, for range %d\n",
+		    s_stat_fns, s_stat_struct, s_stat_partial, nfor);
 	return 0;
 }

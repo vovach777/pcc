@@ -218,7 +218,7 @@ $(CC0):	$(OBJS0)
 $(CC1):	$(OBJS1)
 	$(CC) $(LDFLAGS) $(OBJS1) -o $@ $(LIBS)
 
-$(CC2): $(CC2MSRC)
+$(CC2): $(CC2MSRC) $(wildcard $(top_srcdir)/cc2/cc2.$(TARGMACH).*.c)
 	$(CC) $(LDFLAGS) $(CFLAGS) $(CPPFLAGS) $(CC2MSRC) $(LIBS) -o $@
 
 install: $(DEST)
