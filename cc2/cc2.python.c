@@ -55,6 +55,9 @@ static int poff[64], pw[64], pty[64], np;
 /* "$ @starg <функция> <смещение> <размер>" от cc0 (arch/python/code.c) */
 static int saoff[64], sasz[64], nsa;
 static int has_vararg, va_off;
+static int paoff[64], paty[64], npa;
+static long long laoff[256];
+static int lasz[256], nla;
 
 /* TEMP, у которого берут адрес (ADDROF, op 58; появляется с cc0 -xtemps):
  * живёт не в переменной Python, а в слоте кадра ниже локалов, по адресу fb-off.
@@ -1060,11 +1063,26 @@ static void lfinalize(void)
 				lbad[j] = 1;
 			}
 		}
-		/* Консервативно: если взят адрес fb - bad_off, объект начинается в fb - bad_off
-		 * и растёт вверх к fb, поэтому любой слот с off <= bad_off может пересекаться. */
+		/* Если фронтенд передал точный размер взятого адреса ($ @laddr),
+		 * проверяем только пересечение [a1,b1) с [bad_off - sz, bad_off).
+		 * Иначе (IR от cc0) -- консервативное правило off <= bad_off. */
 		for (j = 0; j < nlbad_addr; j++) {
-			if (loff[i] <= lbad_addr[j])
+			int m, found = 0;
+			long long a2 = 0, b2 = 0;
+			for (m = 0; m < nla; m++) {
+				long long lo = laoff[m] - lasz[m], hi = laoff[m];
+				if (lbad_addr[j] > lo && lbad_addr[j] <= hi) {
+					if (!found || (hi - lo) > (b2 - a2)) {
+						a2 = lo; b2 = hi; found = 1;
+					}
+				}
+			}
+			if (found) {
+				if (a1 < b2 && a2 < b1)
+					lbad[i] = 1;
+			} else if (loff[i] <= lbad_addr[j]) {
 				lbad[i] = 1;
+			}
 		}
 	}
 }
@@ -1582,10 +1600,9 @@ static int inrange(Node *r, int ty)
 		return r->ty == ty;
 	case 2:         /* глобал в Питоне: тоже */
 		return r->ty == ty && gpromoted(r->name);
-	case 23:        /* загрузка из памяти; параметр в переменной -- нет */
-		if (r->ty != ty)
-			return 0;
-		return !(is_slotplus(r->l, &po) && ppromoted(po));
+	case 23:        /* загрузка из памяти или промоутнутого параметра (нормализован в прологе) */
+		(void)po;
+		return r->ty == ty;
 	case 37: {      /* SCONV: W()/U(), кроме тождества signed -> шире */
 		int sb = r->l ? tybase(r->l->ty) : T_INT;
 		if (r->ty != ty)
@@ -2061,20 +2078,34 @@ static void emit_stmt(Node *n)
 		return;
 	}
 	if (n->op == 49) {  /* ASSIGN */
-		pads(ind);
 		if (n->l && (n->l->op == 23 || n->l->op == 2 ||
 		    (n->l->op == 8 && memtemp(n->l) >= 0))) {  /* запись в объект */
+			pads(ind);
 			emit_mem_store(n->l, n->r, n->ty);
 			putchar('\n');
 			return;
 		}
 		if (n->l && n->l->op == 8) {
+			/* пропуск пустых самоприсваиваний tN = tN и безопасного расширения int->long long */
+			if (n->r && n->r->op == 8 && n->r->rval == n->l->rval &&
+			    (is_pointer(n->l->ty) || is_float(n->l->ty) || inrange(n->r, n->l->ty)))
+				return;
+			if (n->r && n->r->op == 37 && n->r->l && n->r->l->op == 8 &&
+			    n->r->l->rval == n->l->rval &&
+			    !is_pointer(n->l->ty) && !is_float(n->l->ty) &&
+			    !is_float(n->r->l->ty) && !is_pointer(n->r->l->ty) &&
+			    is_unsigned(n->l->ty) == is_unsigned(n->r->l->ty) &&
+			    tybits(n->r->l->ty) > 0 && tybits(n->r->l->ty) <= tybits(n->l->ty))
+				return;
 			/* переменная: заворот по типу */
+			pads(ind);
 			printf("t%d = ", (int)n->l->rval);
 			emit_wrapped(n->r, n->l->ty);
 			printf("\n");
 			return;
-		} else if (n->l && n->l->op == 6) {
+		}
+		pads(ind);
+		if (n->l && n->l->op == 6) {
 			/* возврат: приведение к типу функции "как при присваивании"
 			 * (C 6.8.6.4); вызывающий тогда получает значение в диапазоне */
 			printf("a%d = ", (int)n->l->val);
@@ -3341,6 +3372,8 @@ int main(int argc, char **argv)
 			nitems = 0;
 			np = 0;
 			nsa = 0;
+			npa = 0;
+			nla = 0;
 			has_vararg = 0;
 			va_off = 0;
 			npool = 0;      /* узлы живут только внутри функции */
@@ -3361,6 +3394,17 @@ int main(int argc, char **argv)
 			    strcmp(sfn, fname) == 0) {
 				has_vararg = 1;
 				va_off = so;
+			}
+			else if (sscanf(ln + 1, " @param %255s %d %d", sfn, &so, &ss) == 3 &&
+			    strcmp(sfn, fname) == 0 && npa < 64) {
+				paoff[npa] = so;
+				paty[npa] = ss;
+				npa++;
+			}
+			else if (sscanf(ln + 1, " @laddr %255s %lld %d", sfn, &laoff[nla], &ss) == 3 &&
+			    strcmp(sfn, fname) == 0 && nla < 256) {
+				lasz[nla] = ss;
+				nla++;
 			}
 			continue;
 		}
@@ -3394,6 +3438,8 @@ int main(int argc, char **argv)
 			np = 0;
 			for (k = 0; k < nsa; k++)
 				addparam(saoff[k], sasz[k], PTY_STRUCT);
+			for (k = 0; k < npa; k++)
+				addparam(paoff[k], objbytes(paty[k]), paty[k]);
 			for (k = 0; k < nitems; k++)
 				if (items[k].kind == 0)
 					scanparams(items[k].n);
@@ -3501,8 +3547,26 @@ int main(int argc, char **argv)
 				if (!lbad[k])
 					printf("    l%lld = 0\n", loff[k]);
 			for (k = 0; k < np; k++) {
-				if (!pbad[k])
+				if (!pbad[k]) {
+					int b;
+					if (is_pointer(pty[k]) || is_float(pty[k]))
+						continue;
+					b = tybits(pty[k]);
+					if (b > 0 && b < 64) {
+						if (is_unsigned(pty[k]))
+							printf("    p%d &= 0x%llx\n", poff[k], (1ULL << b) - 1);
+						else
+							printf("    p%d = ((p%d + 0x%llx) & 0x%llx) - 0x%llx\n",
+							    poff[k], poff[k], 1ULL << (b - 1), (1ULL << b) - 1, 1ULL << (b - 1));
+					} else if (b == 64) {
+						if (is_unsigned(pty[k]))
+							printf("    p%d &= 0xffffffffffffffff\n", poff[k]);
+						else
+							printf("    p%d = ((p%d + (1 << 63)) & 0xffffffffffffffff) - (1 << 63)\n",
+							    poff[k], poff[k]);
+					}
 					continue;
+				}
 				printf("    ");
 				emit_param_store(poff[k], pty[k]);
 				printf("\n");
