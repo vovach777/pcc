@@ -151,6 +151,8 @@ static int tystore(int ty)
 		SZINT, SZINT, SZLONG, SZLONG, SZLONGLONG, SZLONGLONG,
 		SZFLOAT, SZDOUBLE, SZLDOUBLE };
 	int base = tybase(ty);
+	if (is_pointer(ty))
+		return SZPOINT(0);   /* указатель на что угодно -- 64 бита */
 	return (base >= 0 && base < 16) ? b[base] : 0;
 }
 static int tybytes(int ty)
@@ -564,9 +566,13 @@ static int parse_data(const char *ln, struct dline *d)
 		return 0;
 	d->width = dirwidth(dir);
 	d->kind = D_WORD;
-	if (isdigit((unsigned char)tok[0]) || tok[0] == '-')
-		d->val = strtoll(tok, NULL, 10);
-	else {
+	if (isdigit((unsigned char)tok[0]) || tok[0] == '-') {
+		char *e;
+		d->val = strtoll(tok, &e, 10);
+		/* "144+_st": смещение перед именем (так печатает pcc) */
+		if (*e == '+' && (isalpha((unsigned char)e[1]) || e[1] == '_'))
+			snprintf(d->sym, sizeof d->sym, "%s", e + 1);
+	} else {
 		char *pm = strchr(tok, '+');
 		if (!pm) pm = strchr(tok, '-');
 		if (pm) {
@@ -650,6 +656,10 @@ static long long next_oct(const char **qp)
 	return v;
 }
 
+/* FILE * потоков -- те же номера, что в arch/python/include/stdio.h и LibPy */
+static const char *libc_objs[3] = { "_stdin", "_stdout", "_stderr" };
+static int libc_obj_made[3];
+
 /* проход 1: размеры объектов и адреса */
 static void measure_statics(void)
 {
@@ -701,6 +711,16 @@ static void measure_statics(void)
 		if (cur >= 0 && sobj[cur].off > sobj[cur].size)
 			sobj[cur].size = sobj[cur].off;
 	}
+	/* объекты libc, объявленные заголовком (glibc: extern FILE *stderr),
+	 * но не определённые в программе: свой слот с дескриптором потока */
+	for (i = 0; i < 3; i++)
+		if (acc_find(libc_objs[i]) >= 0 && stat_find(libc_objs[i]) < 0) {
+			int k = stat_get(libc_objs[i]);
+			if (k >= 0) {
+				sobj[k].size = 8;
+				libc_obj_made[i] = 1;
+			}
+		}
 	/* адреса: 8, 16-байтное выравнивание, без наложений */
 	static_end = 8;
 	for (i = 0; i < nsobj; i++) {
@@ -866,6 +886,10 @@ static void emit_statics(void)
 			}
 		}
 	}
+	for (i = 0; i < 3; i++)
+		if (libc_obj_made[i])
+			printf("_st8(HEAP, %lld, %d)\n",
+			    static_addr(libc_objs[i]), i + 1);
 }
 
 /* --- параметры функции --- */
@@ -3375,8 +3399,11 @@ static void scan_ir_usage(void)
 		if (ir_has_sym(stdio_syms[i])) { u_stdio = 1; break; }
 	for (i = 0; libc_syms[i]; i++)
 		if (ir_has_sym(libc_syms[i])) { u_libc = 1; break; }
-	for (i = 0; libm_syms[i]; i++)
-		if (ir_has_sym(libm_syms[i])) { u_libm = 1; break; }
+	for (i = 0; libm_syms[i]; i++) {
+		char ln[32];
+		snprintf(ln, sizeof ln, "%sl", libm_syms[i]);   /* long double */
+		if (ir_has_sym(libm_syms[i]) || ir_has_sym(ln)) { u_libm = 1; break; }
+	}
 	for (i = 0; alloc_syms[i]; i++)
 		if (ir_has_sym(alloc_syms[i])) { u_alloc = 1; break; }
 	if (u_libc) { u_stdio = 1; u_alloc = 1; }
@@ -3629,12 +3656,20 @@ static void emit_runtime(void)
 		       "_log, _log10, _log2, _log1p, _pow, _sqrt, _cbrt = _lm.log, _lm.log10, _lm.log2, _lm.log1p, _lm.pow, _lm.sqrt, _lm.cbrt\n"
 		       "_hypot, _fabs, _copysign, _floor, _ceil, _trunc, _round = _lm.hypot, _lm.fabs, _lm.copysign, _lm.floor, _lm.ceil, _lm.trunc, _lm.round\n"
 		       "_fmod, _remainder, _ldexp, _frexp, _modf = _lm.fmod, _lm.remainder, _lm.ldexp, _lm.frexp, _lm.modf\n"
-		       "_fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isnan, _lm.isinf, _lm.isfinite, _lm.signbit\n");
+		       "_fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isnan, _lm.isinf, _lm.isfinite, _lm.signbit\n"
+		       /* long double == double (SZLDOUBLE 64): fooL -- те же функции */
+		       "for _n in ('sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2', 'sinh', 'cosh', 'tanh',\n"
+		       "           'exp', 'exp2', 'expm1', 'log', 'log10', 'log2', 'log1p', 'pow', 'sqrt', 'cbrt',\n"
+		       "           'hypot', 'fabs', 'copysign', 'floor', 'ceil', 'trunc', 'round',\n"
+		       "           'fmod', 'remainder', 'ldexp', 'frexp', 'modf', 'fmin', 'fmax'):\n"
+		       "    globals()['_' + _n + 'l'] = globals()['_' + _n]\n");
 	}
-	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n"
+	/* срез справа копируется до записи: годится и для перекрытия (memmove) */
+	printf("def _memcpy(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n"
+	       "_memmove = _memcpy\n"
 	       "def _stasg(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n"
 	       "def _stv(a, k): return HEAP[a:a+k]\n"
-	       "def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n"
+	       "def _memset(d, c, k):\n    HEAP[d:d+k] = bytes([c & 0xff]) * k\n    return d\n"
 	       "def _atoi(p):\n"
 	       "    s = _cstr(p).strip()\n"
 	       "    n = 0\n"
@@ -3795,6 +3830,81 @@ static int match_setjmp_stmt(Node *n, Node **out_lhs, Node **out_buf)
 	*out_lhs = lhs;
 	*out_buf = args[0];
 	return 1;
+}
+
+/* найти вызов setjmp внутри выражения (не на верхнем уровне) */
+static Node **sj_find(Node **pp)
+{
+	Node *n = *pp, **r;
+
+	if (!n)
+		return NULL;
+	if (n->op == 41 && n->l && n->l->op == 4 && is_setjmp_name(n->l->name))
+		return pp;
+	if (is_leaf(n->op))
+		return NULL;
+	if ((r = sj_find(&n->l)) != NULL)
+		return r;
+	return is_binary(n->op) ? sj_find(&n->r) : NULL;
+}
+
+static long long sj_maxtemp(Node *n)
+{
+	long long m = 0, x;
+
+	if (!n)
+		return 0;
+	if (n->op == 8)
+		m = n->rval;
+	if (!is_leaf(n->op)) {
+		if ((x = sj_maxtemp(n->l)) > m) m = x;
+		if (is_binary(n->op) && (x = sj_maxtemp(n->r)) > m) m = x;
+	}
+	return m;
+}
+
+/*
+ * setjmp внутри выражения (glibc: if (setjmp(buf) == 0) {...}, как в
+ * libtcc.c): вынести в отдельный оператор tN = setjmp(buf), который
+ * понимает диспетчер, а в выражении оставить tN.
+ */
+static void sj_hoist(void)
+{
+	int k;
+	long long mt = 0, x;
+	Node **pp, *t, *a;
+
+	for (k = 0; k < nitems; k++)
+		if (items[k].kind == 0 && (x = sj_maxtemp(items[k].n)) > mt)
+			mt = x;
+	for (k = 0; k < nitems; k++) {
+		Node *lhs, *buf;
+		if (items[k].kind != 0 || match_setjmp_stmt(items[k].n, &lhs, &buf))
+			continue;
+		if ((pp = sj_find(&items[k].n)) == NULL)
+			continue;
+		if (nitems + 1 >= MAXNODE || npool + 2 >= MAXNODE)
+			return;
+		t = &pool[npool++];
+		memset(t, 0, sizeof *t);
+		t->op = 8;
+		t->ty = (*pp)->ty;
+		t->rval = ++mt;
+		a = &pool[npool++];
+		memset(a, 0, sizeof *a);
+		a->op = 49;
+		a->ty = t->ty;
+		a->l = t;
+		a->r = *pp;
+		*pp = &pool[npool++];
+		*(*pp) = *t;
+		memmove(&items[k + 1], &items[k], (nitems - k) * sizeof items[0]);
+		items[k].kind = 0;
+		items[k].label = 0;
+		items[k].n = a;
+		nitems++;
+		k++;
+	}
 }
 
 static void emit_sj_assign(Node *lhs, const char *val_expr, int pad_n)
@@ -4137,6 +4247,7 @@ int main(int argc, char **argv)
 				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & _M64)\n", va_off);
 			}
 			/* проверка вызовов setjmp в теле функции */
+			sj_hoist();
 			int nsj = 0, sj_lab[MAXSJ];
 			Node *sj_lhs[MAXSJ], *sj_buf[MAXSJ], *sj_node[MAXSJ];
 			{

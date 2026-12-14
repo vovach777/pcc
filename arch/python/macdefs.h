@@ -260,3 +260,11 @@ int COLORMAP(int c, int *r);
 /* floating point definitions */
 #define	FDFLOAT
 #define	DEFAULT_FPI_DEFS { &fpi_ffloat, &fpi_dfloat, &fpi_dfloat }
+
+/* stdarg: va_start -- адрес первого вариадического слота в кадре
+ * (fb + смещение после последнего именованного параметра); о том, что
+ * функция вариадическая, cc2 узнаёт из "$ @vararg <функция> <смещение>"
+ * (code.c, bfcode).  va_arg/va_end/va_copy -- общие (builtins.c). */
+#define TARGET_VA_START	python_va_start
+#define MYVAARGSZ	SZLONG
+

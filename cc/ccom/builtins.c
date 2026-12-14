@@ -454,6 +454,12 @@ builtin_stdarg_start(const struct bitable *bt, P1ND *a)
 	P1ND *p, *q;
 	int sz;
 
+#ifdef TARGET_VA_START
+	{
+		extern P1ND *TARGET_VA_START(P1ND *);
+		return TARGET_VA_START(a);
+	}
+#endif
 	/* must first deal with argument size; use int size */
 	p = a->n_right;
 	if (p->n_type < INT) {

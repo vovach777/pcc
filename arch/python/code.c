@@ -124,6 +124,8 @@ efcode(void)
 	ecomp(p);
 }
 
+static int py_va_off = -1;
+
 /*
  * code for the beginning of a function; a is an array of
  * indices in symtab for the arguments; n is the number
@@ -134,6 +136,25 @@ bfcode(struct symtab **sp, int cnt)
 	struct symtab *sp2;
 	NODE *n;
 	int i;
+
+	/* вариадическая функция: смещение первого безымянного аргумента в
+	 * кадре (байты от fb) -- для cc2 и для va_start */
+	py_va_off = -1;
+	if (cftnsp->sdf != NULL && cftnsp->sdf->dlst != NULL &&
+	    pr_hasell(cftnsp->sdf->dlst)) {
+		char buf[300];
+		int end = ARGINIT / SZCHAR;
+		for (i = 0; i < cnt; i++) {
+			int e = (int)(sp[i]->soffset / SZCHAR) +
+			    (((int)(tsize(sp[i]->stype, sp[i]->sdf, sp[i]->sap) /
+			    SZCHAR) + 7) & ~7);
+			if (e > end)
+				end = e;
+		}
+		py_va_off = end;
+		snprintf(buf, sizeof buf, "@vararg %s %d", getexname(cftnsp), end);
+		send_passt(IP_ASM, xstrdup(buf));
+	}
 
 	/* структуры по значению: cc2.python не видит их раскладку из
 	 * обращений в теле (поля читаются как отдельные слоты), поэтому
@@ -165,6 +186,30 @@ bfcode(struct symtab **sp, int cnt)
 	}
 }
 
+
+/* va_start(ap, last): ap = fb + py_va_off */
+P1ND *
+python_va_start(P1ND *a)
+{
+	P1ND *p, *q;
+
+	if (py_va_off < 0) {
+		uerror("va_start in a function without ...");
+		return a;
+	}
+	p = block(REG, NULL, NULL, PTR|CHAR, 0, 0);
+	regno(p) = FPREG;
+	p = buildtree(PLUS, p, bcon(py_va_off));
+	q = block(NAME, NULL, NULL, PTR+VOID, 0, 0);
+	q = buildtree(CAST, q, p);
+	p = q->n_right;
+	p1nfree(q->n_left);
+	p1nfree(q);
+	p = buildtree(ASSIGN, a->n_left, p);
+	p1tfree(a->n_right);
+	p1nfree(a);
+	return p;
+}
 
 /* called just before final exit */
 /* flag is 1 if errors, 0 if none */
