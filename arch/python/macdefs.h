@@ -260,3 +260,19 @@ int COLORMAP(int c, int *r);
 /* floating point definitions */
 #define	FDFLOAT
 #define	DEFAULT_FPI_DEFS { &fpi_ffloat, &fpi_dfloat, &fpi_dfloat }
+
+/* Python target varargs: cc2.python unpacks *_va at fb + py_va_off, 8-byte slots */
+extern int py_va_off;
+struct bitable;
+struct p1node;
+struct p1node *python_builtin_stdarg_start(const struct bitable *, struct p1node *);
+struct p1node *python_builtin_va_arg(const struct bitable *, struct p1node *);
+struct p1node *python_builtin_va_end(const struct bitable *, struct p1node *);
+struct p1node *python_builtin_va_copy(const struct bitable *, struct p1node *);
+#define TARGET_STDARGS
+#define TARGET_BUILTINS \
+	{ "__builtin_stdarg_start", python_builtin_stdarg_start, 0, 2, 0, VOID }, \
+	{ "__builtin_va_start", python_builtin_stdarg_start, 0, 2, 0, VOID }, \
+	{ "__builtin_va_arg", python_builtin_va_arg, BTNORVAL|BTNOPROTO, 2, 0, 0 }, \
+	{ "__builtin_va_end", python_builtin_va_end, 0, 1, 0, VOID }, \
+	{ "__builtin_va_copy", python_builtin_va_copy, 0, 2, 0, VOID },

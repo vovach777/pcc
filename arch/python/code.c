@@ -128,6 +128,8 @@ efcode(void)
  * code for the beginning of a function; a is an array of
  * indices in symtab for the arguments; n is the number
  */
+int py_va_off;
+
 void
 bfcode(struct symtab **sp, int cnt)
 {
@@ -145,6 +147,26 @@ bfcode(struct symtab **sp, int cnt)
 		snprintf(buf, sizeof buf, "@starg %s %d %d",
 		    getexname(cftnsp), (int)(sp[i]->soffset / SZCHAR),
 		    (int)(tsize(sp[i]->stype, sp[i]->sdf, sp[i]->sap) / SZCHAR));
+		send_passt(IP_ASM, xstrdup(buf));
+	}
+
+	py_va_off = 0;
+	if (cftnsp->sdf && cftnsp->sdf->dlst && pr_hasell(cftnsp->sdf->dlst)) {
+		char buf[300];
+		int voff = ARGINIT / SZCHAR;
+		for (i = 0; i < cnt; i++) {
+			int off = (int)(sp[i]->soffset / SZCHAR);
+			int end = off + (int)((tsize(sp[i]->stype, sp[i]->sdf, sp[i]->sap) + SZCHAR - 1) / SZCHAR);
+			if (end > voff) voff = end;
+			if (sp[i]->stype != STRTY && sp[i]->stype != UNIONTY) {
+				snprintf(buf, sizeof buf, "@param %s %d %d",
+				    getexname(cftnsp), off, (int)sp[i]->stype);
+				send_passt(IP_ASM, xstrdup(buf));
+			}
+		}
+		py_va_off = (voff + 7) & ~7;
+		snprintf(buf, sizeof buf, "@vararg %s %d",
+		    getexname(cftnsp), py_va_off);
 		send_passt(IP_ASM, xstrdup(buf));
 	}
 

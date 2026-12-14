@@ -508,3 +508,59 @@ void
 pass1_lastchance(struct interpass *ip)
 {
 }
+
+P1ND *
+python_builtin_stdarg_start(const struct bitable *bt, P1ND *a)
+{
+	P1ND *p, *q;
+
+	p = buildtree(PLUS, block(REG, NULL, NULL, PTR+CHAR, 0, 0), bcon(py_va_off));
+	regno(p->n_left) = FPREG;
+	q = block(NAME, NULL, NULL, PTR+VOID, 0, 0);
+	q = buildtree(CAST, q, p);
+	p = q->n_right;
+	p1nfree(q->n_left);
+	p1nfree(q);
+	p = buildtree(ASSIGN, a->n_left, p);
+	p1tfree(a->n_right);
+	p1nfree(a);
+	return p;
+}
+
+P1ND *
+python_builtin_va_arg(const struct bitable *bt, P1ND *a)
+{
+	P1ND *p, *q, *r, *rv;
+	int sz, nodnum;
+
+	p = p1tcopy(a->n_left);
+	q = tempnode(0, p->n_type, p->n_df, p->pss);
+	nodnum = regno(q);
+	rv = buildtree(ASSIGN, q, p);
+
+	r = a->n_right;
+	sz = (int)((tsize(r->n_type, r->n_df, r->pss) + SZCHAR - 1) / SZCHAR);
+	sz = (sz + 7) & ~7;
+	if (sz < 8)
+		sz = 8;
+	rv = buildtree(COMOP, rv, buildtree(PLUSEQ, a->n_left, bcon(sz)));
+
+	p1nfree(a->n_right);
+	p1nfree(a);
+	r = tempnode(nodnum, INCREF(r->n_type), r->n_df, r->pss);
+	return buildtree(COMOP, rv, buildtree(UMUL, r, NULL));
+}
+
+P1ND *
+python_builtin_va_end(const struct bitable *bt, P1ND *a)
+{
+	return a;
+}
+
+P1ND *
+python_builtin_va_copy(const struct bitable *bt, P1ND *a)
+{
+	P1ND *f = buildtree(ASSIGN, a->n_left, a->n_right);
+	p1nfree(a);
+	return f;
+}

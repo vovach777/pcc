@@ -419,6 +419,7 @@ static int dirwidth(const char *dir)
 	if (strcmp(dir, ".word") == 0) return SZINT / 8;
 	if (strcmp(dir, ".long") == 0) return SZLONG / 8;
 	if (strcmp(dir, ".quad") == 0) return SZLONGLONG / 8;
+	if (dir[0] == 0) return SZINT / 8;
 	return 0;
 }
 
@@ -548,6 +549,12 @@ static int parse_data(const char *ln, struct dline *d)
 		return 0;
 	p = ln + 1;
 	while (*p == ' ' || *p == '\t') p++;
+	if (strncmp(p, ".=.+", 4) == 0) {
+		d->name[0] = 0;
+		d->val = strtoll(p + 4, NULL, 10);
+		d->kind = D_SKIP;
+		return 1;
+	}
 	if (*p == '.') {                        /* директива */
 		i = 0;
 		while (*p && *p != ' ' && *p != '\t' && i < (int)sizeof dir - 1)
@@ -862,6 +869,9 @@ static void emit_statics(void)
 					    a, d.w0, d.w1);
 					sobj[cur].off += 8;
 				}
+				break;
+			case D_SKIP:
+				sobj[cur].off += d.val;
 				break;
 			}
 		}
@@ -2485,19 +2495,20 @@ static void emit_expr(Node *n, int ty)
 		if (uns && (is_compare(n->op) || n->op == 19 ||
 		    n->op == 12 || n->op == 13)) {
 			/* точка наблюдения: маскируем только операнды, не гарантированно в [0, 2^N-1] */
+			int nb2 = is_pointer(ty) ? 64 : nb;
 			int uty = is_pointer(ty) ? T_ULONGLONG :
-			          (nb == 8 ? T_UCHAR : nb == 16 ? T_USHORT :
-			           nb == 32 ? T_UNSIGNED : T_ULONGLONG);
+			          (nb2 == 8 ? T_UCHAR : nb2 == 16 ? T_USHORT :
+			           nb2 == 32 ? T_UNSIGNED : T_ULONGLONG);
 			int ml = !inrange(n->l, uty);
 			int mr = !inrange(n->r, uty);
 			if (!is_compare(n->op)) putchar('(');
 			if (ml) u_open();
 			emit_expr(n->l, ty);
-			if (ml) u_close(nb);
+			if (ml) u_close(nb2);
 			printf(" %s ", n->op == 12 ? "//" : op);
 			if (mr) u_open();
 			emit_expr(n->r, ty);
-			if (mr) u_close(nb);
+			if (mr) u_close(nb2);
 			if (!is_compare(n->op)) putchar(')');
 			return;
 		}
@@ -2616,7 +2627,7 @@ static void emit_stmt(Node *n)
 		pads(ind);
 		printf("if (");
 		/* логический контекст -- точка наблюдения для беззнакового */
-		if (n->l && is_unsigned(n->l->ty)) {
+		if (n->l && !is_pointer(n->l->ty) && is_unsigned(n->l->ty)) {
 			u_open();
 			emit_expr(n->l, n->l->ty);
 			u_close(tybits(n->l->ty));
@@ -3631,10 +3642,10 @@ static void emit_runtime(void)
 		       "_fmod, _remainder, _ldexp, _frexp, _modf = _lm.fmod, _lm.remainder, _lm.ldexp, _lm.frexp, _lm.modf\n"
 		       "_fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isnan, _lm.isinf, _lm.isfinite, _lm.signbit\n");
 	}
-	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n"
+	printf("def _memcpy(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n"
 	       "def _stasg(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n"
 	       "def _stv(a, k): return HEAP[a:a+k]\n"
-	       "def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n"
+	       "def _memset(d, c, k):\n    HEAP[d:d+k] = bytes([c & 0xff]) * k\n    return d\n"
 	       "def _atoi(p):\n"
 	       "    s = _cstr(p).strip()\n"
 	       "    n = 0\n"
@@ -3795,6 +3806,31 @@ static int match_setjmp_stmt(Node *n, Node **out_lhs, Node **out_buf)
 	*out_lhs = lhs;
 	*out_buf = args[0];
 	return 1;
+}
+
+static void scan_maxtemp(Node *n, long long *mx)
+{
+	if (!n)
+		return;
+	if (n->op == 8 && n->rval > *mx)
+		*mx = n->rval;
+	scan_maxtemp(n->l, mx);
+	scan_maxtemp(n->r, mx);
+}
+
+static Node **find_nested_setjmp(Node **np)
+{
+	Node *n = *np;
+	Node **hit;
+	if (!n)
+		return NULL;
+	if (n->op == 41 && n->l && n->l->op == 4 && is_setjmp_name(n->l->name))
+		return np;
+	if ((hit = find_nested_setjmp(&n->l)) != NULL)
+		return hit;
+	if ((hit = find_nested_setjmp(&n->r)) != NULL)
+		return hit;
+	return NULL;
 }
 
 static void emit_sj_assign(Node *lhs, const char *val_expr, int pad_n)
@@ -4064,6 +4100,8 @@ int main(int argc, char **argv)
 				printf("%sp%d", k ? ", " : "", poff[k]);
 			if (has_vararg)
 				printf("%s*_va", np ? ", " : "");
+			else
+				printf("%s*_extra", np ? ", " : "");
 			printf("):\n");
 			{
 				int first = 1;
@@ -4080,6 +4118,70 @@ int main(int argc, char **argv)
 				if (!first)
 					putchar('\n');
 			}
+			/* проверка и вынос вложенных вызовов setjmp (if (setjmp(env) == 0), switch и т.д.) */
+			int nsj = 0, sj_lab[MAXSJ];
+			Node *sj_lhs[MAXSJ], *sj_buf[MAXSJ], *sj_node[MAXSJ];
+			{
+				int maxlab = retlbl > 0 ? retlbl : 1000;
+				long long maxtemp = 0;
+				for (k = 0; k < nitems; k++) {
+					if (items[k].kind == 1 && items[k].label > maxlab)
+						maxlab = items[k].label;
+					else if (items[k].kind == 0)
+						scan_maxtemp(items[k].n, &maxtemp);
+				}
+				for (k = 0; k < nitems; k++) {
+					Node *lhs = NULL, *sbuf = NULL;
+					if (items[k].kind != 0)
+						continue;
+					if (!match_setjmp_stmt(items[k].n, &lhs, &sbuf)) {
+						Node **slot;
+						while ((slot = find_nested_setjmp(&items[k].n)) != NULL &&
+						    npool + 2 <= MAXNODE && nitems + 2 < MAXNODE) {
+							Node *call = *slot;
+							Node *tmp = &pool[npool++];
+							Node *asg = &pool[npool++];
+							memset(tmp, 0, sizeof *tmp);
+							tmp->op = 8;
+							tmp->ty = call->ty ? call->ty : T_INT;
+							tmp->rval = ++maxtemp;
+							memset(asg, 0, sizeof *asg);
+							asg->op = 49;
+							asg->ty = tmp->ty;
+							asg->l = tmp;
+							asg->r = call;
+							*slot = tmp;
+							memmove(&items[k + 1], &items[k],
+							    (nitems - k) * sizeof items[0]);
+							items[k].kind = 0;
+							items[k].label = 0;
+							items[k].n = asg;
+							nitems++;
+							k++;
+						}
+					}
+				}
+				for (k = 0; k < nitems; k++) {
+					Node *lhs = NULL, *sbuf = NULL;
+					if (items[k].kind == 0 &&
+					    match_setjmp_stmt(items[k].n, &lhs, &sbuf) &&
+					    nsj < MAXSJ && nitems + 1 < MAXNODE) {
+						int slab = ++maxlab;
+						sj_lab[nsj] = slab;
+						sj_lhs[nsj] = lhs;
+						sj_buf[nsj] = sbuf;
+						sj_node[nsj] = items[k].n;
+						nsj++;
+						memmove(&items[k + 2], &items[k + 1],
+						    (nitems - k - 1) * sizeof items[0]);
+						items[k + 1].kind = 1;
+						items[k + 1].label = slab;
+						items[k + 1].n = NULL;
+						nitems++;
+						k++; /* пропустить вставленную метку */
+					}
+				}
+			}
 			if (hasframe) {
 				printf("    global SP\n");
 				/* кадр в сырой памяти: локалы ниже fb, параметры выше */
@@ -4091,6 +4193,8 @@ int main(int argc, char **argv)
 				else
 					printf("    SP = fb\n");
 				printf("    if SP > len(HEAP): _reserve(SP)\n");
+			} else if (nsj) {
+				printf("    global SP\n");
 			}
 			printf("    t0 = 0\n    a0 = 0\n");
 			for (k = 0; k < nloc; k++)
@@ -4135,35 +4239,6 @@ int main(int argc, char **argv)
 				printf("            HEAP[fb + %d + _vi * 8 : fb + %d + _vi * 8 + len(_vv)] = _vv\n", va_off, va_off);
 				printf("        else:\n");
 				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & _M64)\n", va_off);
-			}
-			/* проверка вызовов setjmp в теле функции */
-			int nsj = 0, sj_lab[MAXSJ];
-			Node *sj_lhs[MAXSJ], *sj_buf[MAXSJ], *sj_node[MAXSJ];
-			{
-				int maxlab = retlbl > 0 ? retlbl : 1000;
-				for (k = 0; k < nitems; k++)
-					if (items[k].kind == 1 && items[k].label > maxlab)
-						maxlab = items[k].label;
-				for (k = 0; k < nitems; k++) {
-					Node *lhs = NULL, *sbuf = NULL;
-					if (items[k].kind == 0 &&
-					    match_setjmp_stmt(items[k].n, &lhs, &sbuf) &&
-					    nsj < MAXSJ && nitems + 1 < MAXNODE) {
-						int slab = ++maxlab;
-						sj_lab[nsj] = slab;
-						sj_lhs[nsj] = lhs;
-						sj_buf[nsj] = sbuf;
-						sj_node[nsj] = items[k].n;
-						nsj++;
-						memmove(&items[k + 2], &items[k + 1],
-						    (nitems - k - 1) * sizeof items[0]);
-						items[k + 1].kind = 1;
-						items[k + 1].label = slab;
-						items[k + 1].n = NULL;
-						nitems++;
-						k++; /* пропустить вставленную метку */
-					}
-				}
 			}
 			/* структурный вывод; отказ или setjmp -- диспетчер pc */
 			if (!nostruct && nsj == 0 && emit_structured(retlbl, hasframe, frame))
@@ -4215,8 +4290,8 @@ int main(int argc, char **argv)
 								if (hit_sj >= 0) {
 									printf("%s            _sjb = ", p4);
 									emit_expr(sj_buf[hit_sj], sj_buf[hit_sj]->ty);
-									printf("\n%s            _sj[_sjb] = (%d, %s, %d)\n",
-									    p4, sj_lab[hit_sj], hasframe ? "SP" : "0", hit_sj);
+									printf("\n%s            _sj[_sjb] = (%d, SP, %d)\n",
+									    p4, sj_lab[hit_sj], hit_sj);
 									emit_sj_assign(sj_lhs[hit_sj], "0", ind);
 									printf("%s            pc = %d\n%s            continue\n",
 									    p4, sj_lab[hit_sj], p4);
@@ -4251,13 +4326,16 @@ int main(int argc, char **argv)
 					printf("            _sje = _sj.get(_lj.buf)\n");
 					printf("            if _sje is None: raise\n");
 					printf("            pc = _sje[0]\n");
-					if (hasframe)
-						printf("            SP = _sje[1]\n");
-					for (si = 0; si < nsj; si++) {
-						if (!sj_lhs[si])
-							continue;
-						printf("            %sif _sje[2] == %d:\n", si ? "el" : "", si);
-						emit_sj_assign(sj_lhs[si], "_lj.val", 16);
+					printf("            SP = _sje[1]\n");
+					{
+						int first_sj = 1;
+						for (si = 0; si < nsj; si++) {
+							if (!sj_lhs[si])
+								continue;
+							printf("            %sif _sje[2] == %d:\n", first_sj ? "" : "el", si);
+							first_sj = 0;
+							emit_sj_assign(sj_lhs[si], "_lj.val", 16);
+						}
 					}
 					printf("            continue\n");
 				}

@@ -835,7 +835,7 @@ void dwarf_end(void);
 /*
  * Allocation routines.
  */
-#if defined(__PCC__) || defined(__GNUC__)
+#if (defined(__PCC__) || defined(__GNUC__)) && !defined(mach_python)
 #define	FUNALLO(x)	__builtin_alloca(x)
 #define	FUNFREE(x)	((void)0)
 #elif defined(HAVE_ALLOCA)
