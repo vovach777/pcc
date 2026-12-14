@@ -741,7 +741,7 @@ void dwarf_end(void);
 
 /* Generate a bitmask from a given type size.
  * A width of 64 bits or more covers the whole CONSZ; shifting by it is UB. */
-#define SZMASK(y) ((y) >= 64 ? ~0LL : ((((1LL << ((y)-1))-1) << 1) | 1))
+#define SZMASK(y) ((y) <= 0 ? 0LL : (y) >= 64 ? ~0LL : ((((1LL << ((y)-1))-1) << 1) | 1))
 
 /*
  * finction specifiers.

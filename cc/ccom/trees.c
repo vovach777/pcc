@@ -839,7 +839,7 @@ concast(P1ND *p, TWORD t)
 		} else if (t <= ULONGLONG) {
 			slval(p, val & TYPMSK(sztable[t]));
 			if (!ISUNSIGNED(t)) {
-				if (val & (1LL << (sztable[t]-1)))
+				if ((U_CONSZ)val & ((U_CONSZ)1 << (sztable[t]-1)))
 					slval(p, glval(p) | ~TYPMSK(sztable[t]));
 			}
 		} else if (t <= LDOUBLE) {
@@ -980,7 +980,8 @@ conval(P1ND *p, int o, P1ND *q)
 		break;
 	case LS:
 		i = (int)val;
-		slval(p, glval(p) << i);
+		/* in unsigned: a negative left operand is UB for << */
+		slval(p, (CONSZ)((U_CONSZ)glval(p) << i));
 		break;
 	case RS:
 		i = (int)val;
@@ -1208,6 +1209,7 @@ stref(P1ND *p)
 	int dsc, fsz;
 	OFFSZ off;
 	struct symtab *s;
+	struct ssdesc *cs;
 
 	/* make p->x */
 	/* this is also used to reference automatic variables */
@@ -1215,6 +1217,7 @@ stref(P1ND *p)
 	s = p->n_right->n_sp;
 	p1nfree(p->n_right);
 	r = p1nfree(p);
+	cs = ISPTR(r->n_type) ? r->n_td->ss : NULL;
 #ifdef GCC_COMPAT
 	xap = attr_find(r->n_ap, GCC_ATYP_PACKED);
 #else
@@ -1266,9 +1269,31 @@ stref(P1ND *p)
 		if (ftyp != p->n_type)
 			p = makety(p, mkqtyp(ftyp));
 	} else {
-		p = offplus(p, off, td);
 #ifndef CAN_UNALIGN
-		/* if target cannot handle unaligned addresses, fix here */
+		/*
+		 * Target cannot handle unaligned addresses: a member of a
+		 * packed struct (or of one under #pragma pack) that may lie
+		 * off its natural alignment -- because its offset is not a
+		 * multiple of it, or because the struct itself is less aligned
+		 * than the member -- is turned into a full-width field.  The
+		 * field code below (rmfldops) then reads and writes it byte by
+		 * byte, as it already does for packed bitfields.
+		 */
+		TWORD mt = s->stype;
+		int mal, sal = cs ? cs->al : 0;
+
+		if (sal == 0 || mt > BTMASK || mt < SHORT || mt > ULONGLONG) {
+			p = offplus(p, off, td);
+		} else if ((mal = talign(mt, s->sss)) > sal || off % mal != 0) {
+			p = offplus(p, off, td);
+			p = block(FLD, p, NULL, mt, 0, s->sss);
+			p->n_qual = td->qual;
+			p->n_rval = PKFIELD((int)tsize(mt, 0, 0), 0);
+			p->n_ap = attr_add(p->n_ap, attr_new(GCC_ATYP_PACKED, 1));
+		} else
+			p = offplus(p, off, td);
+#else
+		p = offplus(p, off, td);
 #endif
 	}
 
@@ -2472,6 +2497,7 @@ has_se(P1ND *p)
 static P1ND *
 rdualfld(P1ND *p, TWORD t, TWORD ct, int off, int fsz)
 {
+	TWORD ut;
 	int t2f, inbits, tsz, ctsz;
 	P1ND *q, *r;
 
@@ -2489,36 +2515,41 @@ rdualfld(P1ND *p, TWORD t, TWORD ct, int off, int fsz)
 	}
 #endif
 	p = makety(p, mkqtyp(PTR|ct));
+	/*
+	 * Bits are gathered and shifted left in the unsigned variant of t
+	 * (a signed left shift into the sign bit is undefined), converted
+	 * to t, and only then shifted right to sign- or zero-extend.
+	 */
+	ut = ENUNSIGN(t);
 	if (off + fsz <= ctsz) {
 		/* only one operation needed */
 		q = buildtree(UMUL, buildtree(PLUS, p, bcon(t2f)), 0);
-		q = makety(q, mkqtyp(t));
+		q = makety(q, mkqtyp(ut));
 		ctsz = tsize(t, 0, 0);
-		q = buildtree(LS, q, bcon(ctsz-fsz-off));
-		q = buildtree(RS, q, bcon(ctsz-fsz));
+		q = TYPLS(q, bcon(ctsz-fsz-off), ut);
+		q = makety(q, mkqtyp(t));
+		q = TYPRS(q, bcon(ctsz-fsz), t);
 	} else {
 		q = buildtree(UMUL, buildtree(PLUS, p1tcopy(p), bcon(t2f)), 0);
-		q = makety(TYPRS(q, bcon(off), ct), mkqtyp(t));
+		q = makety(TYPRS(q, bcon(off), ct), mkqtyp(ut));
 		inbits = ctsz - off;
 		t2f++;
 
 		while (fsz > inbits) {
 			r = buildtree(UMUL,
 			    buildtree(PLUS, p1tcopy(p), bcon(t2f)), 0);
-			r = makety(r, mkqtyp(t));
-			r = TYPLS(r, bcon(inbits), t);
-			q = TYPOR(q, r, t);
+			r = makety(r, mkqtyp(ut));
+			r = TYPLS(r, bcon(inbits), ut);
+			q = TYPOR(q, r, ut);
 			inbits += ctsz;
 			t2f++;
 		}
-		/* sign/zero extend XXX - RS must sign extend */
 		tsz = (int)tsize(t, 0, 0);
-		if (!ISUNSIGNED(t)) {
-			t = DEUNSIGN(t);
-			q = makety(q, mkqtyp(t));
-		}
-		q = TYPLS(q, bcon(tsz-fsz), t);
-		q = TYPRS(q, bcon(tsz-fsz), t);
+		if (tsz != fsz)
+			q = TYPLS(q, bcon(tsz-fsz), ut);
+		q = makety(q, mkqtyp(t));
+		if (tsz != fsz)
+			q = TYPRS(q, bcon(tsz-fsz), t);
 		p1tfree(p);
 	}
 
@@ -2552,7 +2583,7 @@ wrualfld(P1ND *val, P1ND *d, TWORD t, TWORD ct, int off, int fsz)
 		/* only one operation needed */
 		d = buildtree(UMUL, buildtree(PLUS, d, bcon(t2f)), 0);	
 		p = p1tcopy(d); 
-		p = TYPAND(p, xbcon(~(SZMASK(fsz) << off), 0, ct), ct);
+		p = TYPAND(p, xbcon((CONSZ)~((U_CONSZ)SZMASK(fsz) << off), 0, ct), ct);
 
 		val = makety(val, mkqtyp(ct));
 		q = TYPAND(val, xbcon(SZMASK(fsz), 0, ct), ct);
@@ -2725,7 +2756,7 @@ rmfldops(P1ND *p)
 			p = buildtree(RS, p, bcon(fsz));
 #else
 			{
-				p = buildtree(DIV, p, xbcon(1LL << fsz, 0, t));
+				p = buildtree(DIV, p, xbcon((CONSZ)((U_CONSZ)1 << fsz), 0, t));
 				/* avoid wrong sign if divisor gets negative */
 				if ((t == LONGLONG && fsz == SZLONGLONG-1) ||
 				    (t == LONG && fsz == SZLONG-1) ||

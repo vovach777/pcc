@@ -152,9 +152,16 @@ clocal(NODE *p)
 			}
 		}
 
+		/* unsigned -> int через битовую операцию или сдвиг влево:
+		 * её значение в Питоне -- 0..2^32-1, а cc2 считает знаковые
+		 * результаты OR/AND/XOR/LS уже завёрнутыми; SCONV остаётся
+		 * и заворачивает (чтение невыровненных полей по байтам) */
 		if (DEUNSIGN(p->n_type) == INT && DEUNSIGN(l->n_type) == INT &&
 		    coptype(l->n_op) == BITYPE && l->n_op != COMOP &&
-		    l->n_op != QUEST && l->n_op != ASSIGN && l->n_op != RS) {
+		    l->n_op != QUEST && l->n_op != ASSIGN && l->n_op != RS &&
+		    !(!ISUNSIGNED(p->n_type) && ISUNSIGNED(l->n_type) &&
+		    (l->n_op == OR || l->n_op == ER || l->n_op == AND ||
+		    l->n_op == LS))) {
 			l->n_type = p->n_type;
 			p1nfree(p);
 			return l;
