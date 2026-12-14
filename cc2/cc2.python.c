@@ -56,8 +56,9 @@ static int poff[64], pw[64], pty[64], np;
 static int saoff[64], sasz[64], nsa;
 static int has_vararg, va_off;
 static int paoff[64], paty[64], npa;
-static long long laoff[256];
-static int lasz[256], nla;
+#define MAXLADDR 8192
+static long long laoff[MAXLADDR];
+static int lasz[MAXLADDR], nla;
 
 /* TEMP, у которого берут адрес (ADDROF, op 58; появляется с cc0 -xtemps):
  * живёт не в переменной Python, а в слоте кадра ниже локалов, по адресу fb-off.
@@ -3644,6 +3645,7 @@ int main(int argc, char **argv)
 		if (ln[0] == '$') {
 			char sfn[256];
 			int so, ss;
+			long long lo;
 			/* только своя функция: при инлайне строка едет в чужое тело */
 			if (sscanf(ln + 1, " @starg %255s %d %d", sfn, &so, &ss) == 3 &&
 			    strcmp(sfn, fname) == 0 && nsa < 64) {
@@ -3662,8 +3664,16 @@ int main(int argc, char **argv)
 				paty[npa] = ss;
 				npa++;
 			}
-			else if (sscanf(ln + 1, " @laddr %255s %lld %d", sfn, &laoff[nla], &ss) == 3 &&
-			    strcmp(sfn, fname) == 0 && nla < 256) {
+			else if (sscanf(ln + 1, " @laddr %255s %lld %d", sfn, &lo, &ss) == 3 &&
+			    strcmp(sfn, fname) == 0) {
+				/* раньше sscanf писал прямо в laoff[nla] до проверки
+				 * границы: 257-я запись -- запись за массив (UB) */
+				if (nla >= MAXLADDR) {
+					fprintf(stderr, "cc2.python: %s: too many @laddr "
+					    "(> %d)\n", fname, MAXLADDR);
+					return 1;
+				}
+				laoff[nla] = lo;
 				lasz[nla] = ss;
 				nla++;
 			}
