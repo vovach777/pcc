@@ -42,8 +42,8 @@ typedef struct Item {
 	Node *n;
 } Item;
 
-static char *lines[MAXNODE];
-static int nlines;
+static char **lines;
+static int nlines, caplines;
 static Node pool[MAXNODE];
 static int npool;
 static Item items[MAXNODE];
@@ -54,6 +54,7 @@ static int poff[64], pw[64], pty[64], np;
 #define PTY_STRUCT (-1)     /* структура по значению: в кадре, pw -- размер */
 /* "$ @starg <функция> <смещение> <размер>" от cc0 (arch/python/code.c) */
 static int saoff[64], sasz[64], nsa;
+static int has_vararg, va_off;
 
 /* TEMP, у которого берут адрес (ADDROF, op 58; появляется с cc0 -xtemps):
  * живёт не в переменной Python, а в слоте кадра ниже локалов, по адресу fb-off.
@@ -561,8 +562,17 @@ static int parse_data(const char *ln, struct dline *d)
 	d->kind = D_WORD;
 	if (isdigit((unsigned char)tok[0]) || tok[0] == '-')
 		d->val = strtoll(tok, NULL, 10);
-	else
+	else {
+		char *pm = strchr(tok, '+');
+		if (!pm) pm = strchr(tok, '-');
+		if (pm) {
+			d->val = strtoll(pm, NULL, 10);
+			*pm = 0;
+		} else {
+			d->val = 0;
+		}
 		snprintf(d->sym, sizeof d->sym, "%s", tok);
+	}
 	return 1;
 }
 
@@ -798,6 +808,8 @@ static void emit_statics(void)
 					 * внешнее имя -- номер в _FTAB */
 					if (is_defined_fn(d.sym) || t < 0)
 						t = fn_id(d.sym);
+					else
+						t += d.val;
 					printf("_st%d(HEAP, %lld, %lld)\n", w, a, t);
 				} else {
 					/* отрицательное -- в беззнаковое той же ширины */
@@ -971,6 +983,92 @@ static void pscan(Node *n)
 	pscan(n->r);
 }
 
+/* Промоция скалярных локалов (fb - off) без взятого адреса в переменные Python l<off> */
+#define MAXLOC 512
+static long long loff[MAXLOC];
+static int lty[MAXLOC], lsz[MAXLOC], lbad[MAXLOC], nloc;
+static long long lbad_addr[MAXLOC];
+static int nlbad_addr;
+
+static int is_slotminus(Node *n, long long *off)
+{
+	if (!n || n->op != 11) return 0;
+	if (!n->l || n->l->op != 6 || n->l->rval != 5) return 0;
+	if (!n->r || n->r->op != 4 || n->r->name[0]) return 0;
+	*off = n->r->val;
+	return *off > 0;
+}
+
+static int lidx(long long off)
+{
+	int i;
+	for (i = 0; i < nloc; i++)
+		if (loff[i] == off) return i;
+	return -1;
+}
+
+static int lpromoted(long long off)
+{
+	int i = lidx(off);
+	return i >= 0 && !lbad[i];
+}
+
+static int is_sou(int ty);
+static void lscan(Node *n)
+{
+	long long off;
+	if (!n) return;
+	if (n->op == 23 && is_slotminus(n->l, &off)) {
+		int ty = n->ty;
+		int sz = objbytes(ty);
+		int i = lidx(off);
+		int bad = (sz <= 0 || sz > 8 || is_sou(ty));
+		if (i < 0) {
+			if (nloc < MAXLOC) {
+				i = nloc++;
+				loff[i] = off;
+				lty[i] = ty;
+				lsz[i] = sz;
+				lbad[i] = bad;
+			}
+		} else {
+			if (lty[i] != ty || bad)
+				lbad[i] = 1;
+		}
+		return;
+	}
+	if (is_slotminus(n, &off)) {
+		/* Адрес fb-off взят явно (массив, структура или &x) */
+		if (nlbad_addr < MAXLOC)
+			lbad_addr[nlbad_addr++] = off;
+		return;
+	}
+	lscan(n->l);
+	lscan(n->r);
+}
+
+static void lfinalize(void)
+{
+	int i, j;
+	/* Если два слота перекрываются по байтам, оба в память */
+	for (i = 0; i < nloc; i++) {
+		long long a1 = loff[i] - lsz[i], b1 = loff[i];
+		for (j = i + 1; j < nloc; j++) {
+			long long a2 = loff[j] - lsz[j], b2 = loff[j];
+			if (a1 < b2 && a2 < b1) {
+				lbad[i] = 1;
+				lbad[j] = 1;
+			}
+		}
+		/* Консервативно: если взят адрес fb - bad_off, объект начинается в fb - bad_off
+		 * и растёт вверх к fb, поэтому любой слот с off <= bad_off может пересекаться. */
+		for (j = 0; j < nlbad_addr; j++) {
+			if (loff[i] <= lbad_addr[j])
+				lbad[i] = 1;
+		}
+	}
+}
+
 static int nstslot;
 
 static void scanstcalls(Node *n, int *frame)
@@ -995,6 +1093,11 @@ static int uses_fb(Node *n)
 		return 0;
 	if (n->op == 23 && is_slotplus(n->l, &po) && ppromoted(po))
 		return 0;       /* параметр в переменной: кадр не нужен */
+	{
+		long long lo;
+		if (slotoff(n, &lo) && lpromoted(lo))
+			return 0;       /* локал в переменной: кадр не нужен */
+	}
 	if (is_framereg(n))
 		return 1;
 	return uses_fb(n->l) || uses_fb(n->r);
@@ -1006,10 +1109,14 @@ static void scanparams(Node *n)
 	if (!n)
 		return;
 	if (n->op == 23 && n->l && is_slotplus(n->l, &off)) {
+		if (has_vararg && off >= va_off)
+			return;
 		addparam(off, objbytes(n->ty), n->ty);
 		return;
 	}
 	if (is_slotplus(n, &off)) {
+		if (has_vararg && off >= va_off)
+			return;
 		/* адрес параметра: ширина -- у объекта под указателем */
 		addparam(off, objbytes(deref_ty(n->ty)), deref_ty(n->ty));
 	}
@@ -1232,6 +1339,11 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 
 	if (lhs->op == 2 && gpromoted(lhs->name)) {
 		printf("G%s = ", lhs->name);
+		emit_wrapped(rhs, ty);
+		return;
+	}
+	if (slotoff(lhs, &off) && lpromoted(off)) {
+		printf("l%lld = ", off);
 		emit_wrapped(rhs, ty);
 		return;
 	}
@@ -1684,6 +1796,10 @@ static void emit_expr(Node *n, int ty)
 				return;
 			}
 		}
+		if (slotoff(n, &off) && lpromoted(off)) {
+			printf("l%lld", off);
+			return;
+		}
 		if (slotoff(n, &off) ? emit_vload(ty2, AK_FB, off, NULL)
 		    : emit_vload(ty2, AK_EXPR, 0, n->l))
 			return;
@@ -1755,6 +1871,12 @@ static void emit_expr(Node *n, int ty)
 	case 49: {                              /* ASSIGN внутри выражения */
 		if (n->l && n->l->op == 2 && gpromoted(n->l->name)) {
 			printf("(G%s := ", n->l->name);
+			emit_wrapped(n->r, n->l->ty);
+			putchar(')');
+			return;
+		}
+		if (n->l && slotoff(n->l, &off) && lpromoted(off)) {
+			printf("(l%lld := ", off);
 			emit_wrapped(n->r, n->l->ty);
 			putchar(')');
 			return;
@@ -2006,356 +2128,616 @@ static void emit_stmt(Node *n)
 
 /* Рантайм, вшиваемый в каждую сгенерированную программу. */
 /* BEGIN GENERATED CRT -- tools/gen_crt.py, не править руками */
-/* crt/stdio.py sha256:46ebd9adce988910 */
-static void emit_crt(void)
+/* Auto-generated from LibPy by tools/gen_libpy.py */
+/* libpy/stdio.py (22932 B) sha256:829ee1ffdc3ae114 */
+static void emit_libpy_stdio(void)
 {
 	static const char *src[] = {
-		"_CRT_SRC = '\"\"\"Memory-model-independent byte-level C stdio and printf core.\\n\\nShared single sou",
-		"rce of truth for cpyast, otcc_py, and pcc.\\n\\nCompiler adapter interface (passed to Stdio or for",
-		"mat_*):\\n  read_cstr(ptr) -> bytes      Read NUL-terminated C string from target memory.\\n  read",
-		"_bytes(ptr, n) -> bytes  Read n raw bytes from target memory (for fwrite).\\n  write_bytes(ptr, d",
-		"ata) -> None\\n                               Write raw bytes to target memory (sprintf/fgets/fre",
-		"ad).\\n  on_error(msg: str) -> None   Optional fatal error hook (default: raise RuntimeError).\\n ",
-		" set_errno(code: int) -> None Optional errno setter (default: no-op).\\n\"\"\"\\n\\nimport math\\nimpor",
-		"t os\\nimport struct\\nimport sys\\n\\nBUF_SIZE = 65536  # \\u0447\\u0442\\u0435\\u043d\\u0438\\u0435 stdi",
-		"n \\u043a\\u0443\\u0441\\u043a\\u0430\\u043c\\u0438 \\u0438 \\u0431\\u0443\\u0444\\u0435\\u0440 \\u0432 \\u0440",
-		"\\u0435\\u0436\\u0438\\u043c\\u0435 capture\\nBUFSIZ = 8192     # glibc: \\u0440\\u0430\\u0437\\u043c\\u043",
-		"5\\u0440 \\u0431\\u0443\\u0444\\u0435\\u0440\\u0430, \\u0435\\u0441\\u043b\\u0438 st_blksize \\u043d\\u0435 \\",
-		"u0443\\u0437\\u043d\\u0430\\u0442\\u044c\\n_IOFBF, _IOLBF, _IONBF = 0, 1, 2  # \\u0440\\u0435\\u0436\\u043",
-		"8\\u043c\\u044b setvbuf, \\u0437\\u043d\\u0430\\u0447\\u0435\\u043d\\u0438\\u044f glibc\\n_FMT_CACHE_MAX = ",
-		"512\\n_FMT_CACHE = {}\\n\\n_S_F64_PACK = struct.Struct(\"<d\").pack\\n_S_U64_UNPACK = struct.Struct(\"<",
-		"Q\").unpack\\n\\n\\ndef _default_on_error(msg):\\n    raise RuntimeError(msg)\\n\\n\\ndef _default_set_e",
-		"rrno(code):\\n    return None\\n\\n\\ndef _detect_block_size():\\n    \"\"\"\\u0420\\u0430\\u0437\\u043c\\u04",
-		"35\\u0440 \\u0431\\u043b\\u043e\\u043a\\u0430 stdout \\u043a\\u0430\\u043a \\u0443 glibc: st_blksize \\u043",
-		"f\\u043e\\u0442\\u043e\\u043a\\u0430 (\\u043f\\u0430\\u0439\\u043f, \\u0444\\u0430\\u0439\\u043b -- 4096).\"\"\"",
-		"\\n    try:\\n        bs = os.fstat(sys.stdout.fileno()).st_blksize\\n    except Exception:\\n      ",
-		"  bs = 0\\n    return bs if bs and bs > 0 else BUFSIZ\\n\\n\\ndef _detect_line_buffered():\\n    try:",
-		"\\n        return bool(sys.stdout.isatty())\\n    except Exception:\\n        return False\\n\\n\\ndef",
-		" _hex_round_up(raw, prec, lead, frac):\\n    if prec >= len(raw):\\n        return False\\n    digi",
-		"t = raw[prec]\\n    if digit < \"8\":\\n        return False\\n    if digit > \"8\" or any(c != \"0\" for",
-		" c in raw[prec + 1 :]):\\n        return True\\n    if prec == 0:\\n        return (lead & 1) == 1\\",
-		"n    return (int(frac[-1], 16) & 1) == 1\\n\\n\\ndef _hex_float(x, prec, alt):\\n    \"\"\"glibc %a for",
-		"matter: prec < 0 is shortest exact hex; prec >= 0 rounds half to even.\"\"\"\\n    bits = _S_U64_UNP",
-		"ACK(_S_F64_PACK(float(x)))[0]\\n    bexp = (bits >> 52) & 0x7FF\\n    mant = bits & ((1 << 52) - 1",
-		")\\n    if bexp == 0 and mant == 0:\\n        exp = 0\\n        lead = 0\\n        raw = \"\"\\n    eli",
-		"f bexp == 0:\\n        exp = -1022\\n        lead = 0\\n        raw = f\"{mant:013x}\"\\n    else:\\n  ",
-		"      exp = bexp - 1023\\n        lead = 1\\n        raw = f\"{mant:013x}\"\\n    if prec < 0:\\n     ",
-		"   frac = raw.rstrip(\"0\")\\n        if not frac:\\n            return f\"0x{lead:x}.p{exp:+d}\" if a",
-		"lt else f\"0x{lead:x}p{exp:+d}\"\\n        return f\"0x{lead:x}.{frac}p{exp:+d}\"\\n    if prec == 0:\\",
-		"n        round_up = _hex_round_up(raw, 0, lead, \"\")\\n        frac = \"\"\\n    elif len(raw) <= pre",
-		"c:\\n        round_up = False\\n        frac = raw + \"0\" * (prec - len(raw))\\n    else:\\n        f",
-		"rac = raw[:prec]\\n        round_up = _hex_round_up(raw, prec, lead, frac)\\n    if round_up:\\n   ",
-		"     if prec == 0:\\n            lead += 1\\n        else:\\n            n = int(frac, 16) + 1\\n   ",
-		"         if n >= (1 << (4 * prec)):\\n                lead += 1\\n                frac = \"0\" * pre",
-		"c\\n            else:\\n                frac = f\"{n:0{prec}x}\"\\n    if prec == 0:\\n        return ",
-		"f\"0x{lead:x}.p{exp:+d}\" if alt else f\"0x{lead:x}p{exp:+d}\"\\n    return f\"0x{lead:x}.{frac}p{exp:",
-		"+d}\"\\n\\n\\ndef _pad_raw(raw, flags, width):\\n    if width is None or len(raw) >= width:\\n        ",
-		"return raw\\n    pad = b\" \" * (width - len(raw))\\n    return raw + pad if \"-\" in flags else pad +",
-		" raw\\n\\n\\ndef _pad_num_parts(prefix, body, flags, width, allow_zero):\\n    raw = (prefix + body)",
-		".encode(\"latin1\")\\n    if width is None or len(raw) >= width:\\n        return raw\\n    pad = wid",
-		"th - len(raw)\\n    if \"-\" in flags:\\n        return raw + b\" \" * pad\\n    if allow_zero and \"0\" ",
-		"in flags:\\n        return (prefix + \"0\" * pad + body).encode(\"latin1\")\\n    return b\" \" * pad + ",
-		"raw\\n\\n\\ndef parse_fmt(raw):\\n    \"\"\"Parse a C printf format (bytes or str) into a tuple of lite",
-		"ral bytes and spec tuples.\\n\\n    Each element is either:\\n      - bytes: literal chunk (already",
-		" unescaped for %%)\\n      - tuple: (spec, length, flags, width, prec)\\n        where width/prec ",
-		"are None, int, or \\'*\\'.\\n    \"\"\"\\n    if isinstance(raw, str):\\n        raw = raw.encode(\"latin",
-		"1\")\\n    parts = []\\n    lit = bytearray()\\n    i = 0\\n    n = len(raw)\\n    while i < n:\\n     ",
-		"   ch = raw[i]\\n        if ch != 37:  # \\'%\\'\\n            j = raw.find(37, i)\\n            if j",
-		" < 0:\\n                lit.extend(raw[i:])\\n                break\\n            lit.extend(raw[i:",
-		"j])\\n            i = j\\n            continue\\n        if i + 1 >= n:\\n            lit.append(37)",
-		"\\n            break\\n        if raw[i + 1] == 37:\\n            lit.append(37)\\n            i += ",
-		"2\\n            continue\\n        if lit:\\n            parts.append(bytes(lit))\\n            lit.",
-		"clear()\\n        j = i + 1\\n        flags = \"\"\\n        while j < n and raw[j] in b\"-+ #0\":\\n   ",
-		"         c = chr(raw[j])\\n            if c not in flags:\\n                flags += c\\n          ",
-		"  j += 1\\n        width = None\\n        if j < n and raw[j] == 42:  # \\'*\\'\\n            width =",
-		" \"*\"\\n            j += 1\\n        else:\\n            ws = j\\n            while j < n and 48 <= r",
-		"aw[j] <= 57:\\n                j += 1\\n            if j > ws:\\n                width = int(raw[ws",
-		":j])\\n        prec = None\\n        if j < n and raw[j] == 46:  # \\'.\\'\\n            j += 1\\n    ",
-		"        if j < n and raw[j] == 42:  # \\'*\\'\\n                prec = \"*\"\\n                j += 1\\",
-		"n            else:\\n                ps = j\\n                while j < n and 48 <= raw[j] <= 57:\\",
-		"n                    j += 1\\n                prec = int(raw[ps:j]) if j > ps else 0\\n        len",
-		"gth = \"\"\\n        if j + 1 < n and raw[j : j + 2] in (b\"hh\", b\"ll\"):\\n            length = raw[j",
-		" : j + 2].decode(\"ascii\")\\n            j += 2\\n        elif j < n and raw[j] in b\"hlLzjt\":\\n    ",
-		"        length = chr(raw[j])\\n            j += 1\\n        if j >= n:\\n            parts.append((",
-		"\"__trunc__\", \"\", \"\", None, None))\\n            break\\n        spec = chr(raw[j])\\n        parts.",
-		"append((spec, length, flags, width, prec))\\n        i = j + 1\\n    if lit:\\n        parts.append",
-		"(bytes(lit))\\n    return tuple(parts)\\n\\n\\ndef format_parsed(parsed, args, read_cstr, mlong=64, ",
-		"on_error=None):\\n    \"\"\"Format arguments using a pre-parsed format tuple from parse_fmt().\"\"\"\\n ",
-		"   if on_error is None:\\n        on_error = _default_on_error\\n    out = bytearray()\\n    ai = 0",
-		"\\n    nargs = len(args)\\n    for item in parsed:\\n        if isinstance(item, bytes):\\n         ",
-		"   out.extend(item)\\n            continue\\n        spec, length, flags, width, prec = item\\n    ",
-		"    if spec == \"__trunc__\":\\n            on_error(\"truncated format string\")\\n            return",
-		" bytes(out)\\n        if width == \"*\":\\n            if ai >= nargs:\\n                on_error(f\"m",
-		"issing printf width argument for %{spec}\")\\n                return bytes(out)\\n            w = i",
-		"nt(args[ai])\\n            ai += 1\\n            if w < 0:\\n                if \"-\" not in flags:\\n",
-		"                    flags = flags + \"-\"\\n                w = -w\\n            width = w\\n        ",
-		"if prec == \"*\":\\n            if ai >= nargs:\\n                on_error(f\"missing printf precisio",
-		"n argument for %{spec}\")\\n                return bytes(out)\\n            pr = int(args[ai])\\n   ",
-		"         ai += 1\\n            prec = None if pr < 0 else pr\\n        if ai >= nargs:\\n          ",
-		"  on_error(f\"missing printf argument for %{spec}\")\\n            return bytes(out)\\n        arg =",
-		" args[ai]\\n        ai += 1\\n\\n        if spec in (\"d\", \"i\"):\\n            if length == \"hh\":\\n  ",
-		"              bits = 8\\n            elif length == \"h\":\\n                bits = 16\\n            ",
-		"elif length in (\"ll\", \"j\"):\\n                bits = 64\\n            elif length in (\"l\", \"z\", \"t",
-		"\"):\\n                bits = mlong\\n            else:\\n                bits = 32\\n            mas",
-		"k = (1 << bits) - 1\\n            v = int(arg) & mask\\n            sign_bit = 1 << (bits - 1)\\n  ",
-		"          if v >= sign_bit:\\n                v -= 1 << bits\\n            if v < 0:\\n            ",
-		"    prefix = \"-\"\\n                av = -v\\n            elif \"+\" in flags:\\n                prefi",
-		"x = \"+\"\\n                av = v\\n            elif \" \" in flags:\\n                prefix = \" \"\\n ",
-		"               av = v\\n            else:\\n                prefix = \"\"\\n                av = v\\n ",
-		"           if av == 0 and prec == 0:\\n                body = \"\"\\n            else:\\n            ",
-		"    body = str(av)\\n                if prec is not None and len(body) < prec:\\n                 ",
-		"   body = \"0\" * (prec - len(body)) + body\\n            out.extend(_pad_num_parts(prefix, body, f",
-		"lags, width, allow_zero=(prec is None)))\\n        elif spec in (\"u\", \"x\", \"X\", \"o\"):\\n          ",
-		"  if length == \"hh\":\\n                bits = 8\\n            elif length == \"h\":\\n               ",
-		" bits = 16\\n            elif length in (\"ll\", \"j\"):\\n                bits = 64\\n            elif",
-		" length in (\"l\", \"z\", \"t\"):\\n                bits = mlong\\n            else:\\n                bi",
-		"ts = 32\\n            v = int(arg) & ((1 << bits) - 1)\\n            if v == 0 and prec == 0:\\n   ",
-		"             body = \"0\" if (spec == \"o\" and \"#\" in flags) else \"\"\\n                prefix = \"\"\\n",
-		"            else:\\n                if spec == \"u\":\\n                    body = str(v)\\n         ",
-		"           prefix = \"\"\\n                elif spec == \"o\":\\n                    body = format(v, ",
-		"\"o\")\\n                    prefix = \"\"\\n                    if prec is not None and len(body) < p",
-		"rec:\\n                        body = \"0\" * (prec - len(body)) + body\\n                    if \"#\"",
-		" in flags and (not body or body[0] != \"0\"):\\n                        body = \"0\" + body\\n        ",
-		"        else:\\n                    body = format(v, \"x\" if spec == \"x\" else \"X\")\\n              ",
-		"      if prec is not None and len(body) < prec:\\n                        body = \"0\" * (prec - le",
-		"n(body)) + body\\n                    prefix = (\"0x\" if spec == \"x\" else \"0X\") if (\"#\" in flags a",
-		"nd v != 0) else \"\"\\n                if spec == \"u\" and prec is not None and len(body) < prec:\\n ",
-		"                   body = \"0\" * (prec - len(body)) + body\\n            out.extend(_pad_num_parts",
-		"(prefix, body, flags, width, allow_zero=(prec is None)))\\n        elif spec == \"c\":\\n           ",
-		" out.extend(_pad_raw(bytes([int(arg) & 255]), flags, width))\\n        elif spec == \"s\":\\n       ",
-		"     if isinstance(arg, bytes):\\n                data = arg\\n            elif isinstance(arg, st",
-		"r):\\n                data = arg.encode(\"latin1\")\\n            elif arg == 0 or arg is None:\\n   ",
-		"             data = b\"(null)\" if (prec is None or prec >= 6) else b\"\"\\n            else:\\n      ",
-		"          data = read_cstr(arg)\\n            if prec is not None:\\n                data = data[:",
-		"prec]\\n            out.extend(_pad_raw(data, flags, width))\\n        elif spec == \"p\":\\n        ",
-		"    iv = 0 if arg is None else int(arg)\\n            if iv == 0:\\n                data = b\"(nil)",
-		"\"\\n            else:\\n                data = f\"0x{iv & 0xFFFFFFFFFFFFFFFF:x}\".encode(\"ascii\")\\n ",
-		"           out.extend(_pad_raw(data, flags, width))\\n        elif spec in (\"f\", \"F\", \"e\", \"E\", \"",
-		"g\", \"G\", \"a\", \"A\"):\\n            x = float(arg)\\n            upper = spec in (\"F\", \"E\", \"G\", \"A\"",
-		")\\n            is_special = False\\n            if x != x:\\n                body = \"NAN\" if upper",
-		" else \"nan\"\\n                neg = False\\n                is_special = True\\n            elif ma",
-		"th.isinf(x):\\n                body = \"INF\" if upper else \"inf\"\\n                neg = x < 0\\n   ",
-		"             is_special = True\\n            else:\\n                neg = x < 0 or (x == 0.0 and ",
-		"math.copysign(1.0, x) < 0)\\n                ax = -x if neg else x\\n                if spec in (\"",
-		"a\", \"A\"):\\n                    body = _hex_float(ax, -1 if prec is None else prec, \"#\" in flags)",
-		"\\n                else:\\n                    p = 6 if prec is None else prec\\n                  ",
-		"  alt = \"#\" if \"#\" in flags else \"\"\\n                    if spec in (\"f\", \"F\"):\\n               ",
-		"         body = format(ax, f\"{alt}.{p}f\")\\n                    elif spec in (\"e\", \"E\"):\\n       ",
-		"                 body = format(ax, f\"{alt}.{p}e\")\\n                    else:\\n                  ",
-		"      gp = 1 if p == 0 else p\\n                        body = format(ax, f\"{alt}.{gp}g\")\\n      ",
-		"          if upper:\\n                    body = body.upper()\\n            if neg:\\n             ",
-		"   prefix = \"-\"\\n            elif \"+\" in flags:\\n                prefix = \"+\"\\n            elif ",
-		"\" \" in flags:\\n                prefix = \" \"\\n            else:\\n                prefix = \"\"\\n   ",
-		"         if spec in (\"a\", \"A\") and not is_special:\\n                # 0x/0X prefix stays before ",
-		"0-padding\\n                prefix = prefix + body[:2]\\n                body = body[2:]\\n        ",
-		"    out.extend(_pad_num_parts(prefix, body, flags, width, allow_zero=(not is_special)))\\n       ",
-		" else:\\n            on_error(f\"unsupported format %{spec}\")\\n            return bytes(out)\\n    ",
-		"return bytes(out)\\n\\n\\ndef format_c(fmt, args, read_cstr, mlong=64, on_error=None):\\n    \"\"\"Form",
-		"at C printf call from a C pointer, bytes, or str format.\"\"\"\\n    if isinstance(fmt, bytes):\\n   ",
-		"     raw = fmt\\n    elif isinstance(fmt, str):\\n        raw = fmt.encode(\"latin1\")\\n    else:\\n ",
-		"       raw = read_cstr(fmt)\\n    parsed = _FMT_CACHE.get(raw)\\n    if parsed is None:\\n        p",
-		"arsed = parse_fmt(raw)\\n        if len(_FMT_CACHE) >= _FMT_CACHE_MAX:\\n            _FMT_CACHE.cl",
-		"ear()\\n        _FMT_CACHE[raw] = parsed\\n    return format_parsed(parsed, args, read_cstr, mlong",
-		"=mlong, on_error=on_error)\\n\\n\\nclass FileObj:\\n    __slots__ = (\"kind\", \"fh\", \"eof\", \"err\", \"pu",
-		"shback\")\\n\\n    def __init__(self, kind, fh=None):\\n        self.kind = kind  # \"in\" | \"out\" | \"",
-		"err\" | \"file\"\\n        self.fh = fh\\n        self.eof = False\\n        self.err = False\\n       ",
-		" self.pushback = []\\n\\n\\nclass Stdio:\\n    \"\"\"Byte-level C stdio engine with C-style buffering, ",
-		"SIGPIPE handling, and FILE* table.\"\"\"\\n\\n    def __init__(\\n        self,\\n        read_cstr,\\n ",
-		"       read_bytes,\\n        write_bytes,\\n        *,\\n        on_error=None,\\n        set_errno=",
-		"None,\\n        mlong=64,\\n        line_buffered=None,\\n        capture=False,\\n        stdin_byt",
-		"es=b\"\",\\n        stdin_stream=None,\\n    ):\\n        self._read_cstr = read_cstr\\n        self._",
-		"read_bytes = read_bytes\\n        self._write_bytes = write_bytes\\n        self._on_error = on_er",
-		"ror if on_error is not None else _default_on_error\\n        self._set_errno = set_errno if set_e",
-		"rrno is not None else _default_set_errno\\n        self.mlong = 32 if mlong == 32 else 64\\n      ",
-		"  self._capture = bool(capture)\\n        self._lb = _detect_line_buffered() if line_buffered is ",
-		"None else bool(line_buffered)\\n        self._bs = BUF_SIZE if self._capture else _detect_block_s",
-		"ize()\\n        self._out = bytearray()\\n        self.out_captured = bytearray()\\n        self.er",
-		"r_captured = bytearray()\\n        self._in_buf = bytes(stdin_bytes) if stdin_bytes else b\"\"\\n   ",
-		"     self._in_pos = 0\\n        self._in_len = len(self._in_buf)\\n        self._stdin_stream = st",
-		"din_stream\\n        self.cstdin = 1\\n        self.stdout = 2\\n        self.stderr = 3\\n        s",
-		"elf._files = {\\n            1: FileObj(\"in\"),\\n            2: FileObj(\"out\"),\\n            3: Fi",
-		"leObj(\"err\"),\\n        }\\n        self._next_fid = 4\\n\\n    def set_line_buffered(self, on=True)",
-		":\\n        self._lb = bool(on)\\n\\n    def reset_streams(self, *, stdin_bytes=b\"\", stdin_stream=N",
-		"one, capture=None, line_buffered=None):\\n        self.close_files()\\n        self._out.clear()\\n",
-		"        self.out_captured.clear()\\n        self.err_captured.clear()\\n        self._in_buf = byt",
-		"es(stdin_bytes) if stdin_bytes else b\"\"\\n        self._in_pos = 0\\n        self._in_len = len(se",
-		"lf._in_buf)\\n        self._stdin_stream = stdin_stream\\n        if capture is not None:\\n       ",
-		"     self._capture = bool(capture)\\n        if line_buffered is not None:\\n            self._lb ",
-		"= bool(line_buffered)\\n        elif not self._capture:\\n            self._lb = _detect_line_buff",
-		"ered()\\n        self._bs = BUF_SIZE if self._capture else _detect_block_size()\\n        self._fi",
-		"les = {\\n            1: FileObj(\"in\"),\\n            2: FileObj(\"out\"),\\n            3: FileObj(\"",
-		"err\"),\\n        }\\n        self._next_fid = 4\\n\\n    def setvbuf(self, f, buf, mode, size):\\n   ",
-		"     \"\"\"setvbuf: _IOFBF -- \\u0431\\u043b\\u043e\\u043a\\u0430\\u043c\\u0438 size (\\u0441 buf == NULL -",
-		"- st_blksize, \\u043a\\u0430\\u043a glibc), _IOLBF -- \\u043f\\u043e\\u0441\\u0442\\u0440\\u043e\\u0447\\u0",
-		"43d\\u043e,\\n        _IONBF -- \\u0431\\u0435\\u0437 \\u0431\\u0443\\u0444\\u0435\\u0440\\u0430. \\u0414\\u0",
-		"435\\u0439\\u0441\\u0442\\u0432\\u0443\\u0435\\u0442 \\u043d\\u0430 stdout; stderr \\u0443 \\u043d\\u0430\\u0",
-		"441 \\u0432\\u0441\\u0435\\u0433\\u0434\\u0430 \\u0431\\u0435\\u0437\\n        \\u0431\\u0443\\u0444\\u0435\\u0",
-		"440\\u0430, \\u0443 \\u0444\\u0430\\u0439\\u043b\\u043e\\u0432 fopen -- \\u0431\\u0443\\u0444\\u0435\\u0440 P",
-		"ython. \\u041c\\u043e\\u0436\\u043d\\u043e \\u0437\\u0432\\u0430\\u0442\\u044c \\u0438 \\u043f\\u043e\\u0441\\u",
-		"043b\\u0435 \\u0432\\u044b\\u0432\\u043e\\u0434\\u0430:\\n        \\u043d\\u0430\\u043a\\u043e\\u043f\\u043b\\u",
-		"0435\\u043d\\u043d\\u043e\\u0435 \\u0441\\u043d\\u0430\\u0447\\u0430\\u043b\\u0430 \\u0441\\u0431\\u0440\\u0430",
-		"\\u0441\\u044b\\u0432\\u0430\\u0435\\u0442\\u0441\\u044f.\"\"\"\\n        mode = int(mode)\\n        if mode ",
-		"not in (_IOFBF, _IOLBF, _IONBF):\\n            return -1\\n        fo = self._fobj(f)\\n        if ",
-		"fo is None:\\n            return -1\\n        if f == 2 or fo.kind == \"out\":\\n            self.flu",
-		"sh_out()\\n            if mode == _IONBF:\\n                self._lb, self._bs = False, 1\\n       ",
-		"     else:\\n                self._lb = mode == _IOLBF\\n                size = int(size)\\n       ",
-		"         if buf and size > 0:  # \\u043a\\u0430\\u043a glibc: \\u043f\\u0440\\u0438 buf == NULL size \\",
-		"u043d\\u0435 \\u0443\\u0447\\u0438\\u0442\\u044b\\u0432\\u0430\\u0435\\u0442\\u0441\\u044f\\n                ",
-		"    self._bs = size\\n                elif self._bs <= 1:\\n                    self._bs = BUF_SIZ",
-		"E if self._capture else _detect_block_size()\\n        return 0\\n\\n    def setbuf(self, f, buf):\\",
-		"n        return self.setvbuf(f, buf, _IOFBF if buf else _IONBF, BUFSIZ if buf else 0)\\n\\n    def",
-		" setlinebuf(self, f):\\n        return self.setvbuf(f, 0, _IOLBF, 0)\\n\\n    def _fobj(self, f):\\n",
-		"        if isinstance(f, int):\\n            return self._files.get(f)\\n        if isinstance(f, ",
-		"FileObj):\\n            return f\\n        return None\\n\\n    def flush_out(self):\\n        out = ",
-		"self._out\\n        if not out:\\n            return\\n        if self._capture:\\n            self.",
-		"out_captured.extend(out)\\n            del out[:]\\n            return\\n        try:\\n            ",
-		"sys.stdout.buffer.write(out)\\n            sys.stdout.buffer.flush()\\n        except BrokenPipeEr",
-		"ror:\\n            del out[:]\\n            try:\\n                fd = sys.stdout.fileno()\\n      ",
-		"          dn = os.open(os.devnull, os.O_WRONLY)\\n                os.dup2(dn, fd)\\n              ",
-		"  os.close(dn)\\n            except Exception:\\n                pass\\n            sys.exit(141)\\n",
-		"        del out[:]\\n\\n    def write_stdout(self, data):\\n        out = self._out\\n        out.ex",
-		"tend(data)\\n        if (self._lb and 10 in data) or len(out) >= self._bs:\\n            self.flus",
-		"h_out()\\n        return len(data)\\n\\n    def write_stderr(self, data):\\n        if self._out:\\n ",
-		"           self.flush_out()\\n        if self._capture:\\n            self.err_captured.extend(dat",
-		"a)\\n            return len(data)\\n        try:\\n            sys.stderr.buffer.write(data)\\n     ",
-		"       sys.stderr.buffer.flush()\\n        except BrokenPipeError:\\n            pass\\n        ret",
-		"urn len(data)\\n\\n    def write_stream(self, dest, data):\\n        if dest == 2:\\n            ret",
-		"urn self.write_stdout(data)\\n        if dest == 3:\\n            return self.write_stderr(data)\\n",
-		"        fo = self._fobj(dest)\\n        if fo is None:\\n            self._on_error(\"bad FILE*\")\\n",
-		"            return 0\\n        if fo.kind == \"out\":\\n            return self.write_stdout(data)\\n",
-		"        if fo.kind == \"err\":\\n            return self.write_stderr(data)\\n        if fo.kind == ",
-		"\"file\" and fo.fh is not None:\\n            fo.fh.write(data)\\n            return len(data)\\n    ",
-		"    self._on_error(\"bad FILE*\")\\n        return 0\\n\\n    def putchar(self, c):\\n        b = int(",
-		"c) & 255\\n        out = self._out\\n        out.append(b)\\n        if (self._lb and b == 10) or l",
-		"en(out) >= self._bs:\\n            self.flush_out()\\n        return b\\n\\n    def fputc(self, c, f",
-		"):\\n        b = int(c) & 255\\n        if f == 2:\\n            out = self._out\\n            out.a",
-		"ppend(b)\\n            if (self._lb and b == 10) or len(out) >= self._bs:\\n                self.f",
-		"lush_out()\\n            return b\\n        self.write_stream(f, bytes([b]))\\n        return b\\n\\n",
-		"    def puts(self, s):\\n        data = self._read_cstr(s) + b\"\\\\n\"\\n        self.write_stdout(da",
-		"ta)\\n        return 0\\n\\n    def puts_lit(self, data):\\n        \"\"\"Fast path for puts(\"literal\")",
-		": data already includes trailing newline.\"\"\"\\n        self.write_stdout(data)\\n        return 0\\",
-		"n\\n    def fputs(self, s, f):\\n        data = self._read_cstr(s)\\n        self.write_stream(f, d",
-		"ata)\\n        return 0\\n\\n    def fputs_lit(self, data, f):\\n        \"\"\"Fast path for fputs(\"lit",
-		"eral\", stream).\"\"\"\\n        self.write_stream(f, data)\\n        return 0\\n\\n    def _refill_stdi",
-		"n(self):\\n        if self._out:\\n            self.flush_out()\\n        stream = self._stdin_stre",
-		"am\\n        if stream is None:\\n            return False\\n        read1 = getattr(stream, \"read1",
-		"\", None)\\n        buf = read1(BUF_SIZE) if read1 is not None else stream.read(BUF_SIZE)\\n       ",
-		" if not buf:\\n            self._stdin_stream = None\\n            self._in_buf = b\"\"\\n           ",
-		" self._in_pos = 0\\n            self._in_len = 0\\n            return False\\n        self._in_buf ",
-		"= buf if isinstance(buf, bytes) else bytes(buf)\\n        self._in_pos = 0\\n        self._in_len ",
-		"= len(self._in_buf)\\n        return True\\n\\n    def getchar(self):\\n        pb = self._files[1].",
-		"pushback\\n        if pb:\\n            return pb.pop()\\n        pos = self._in_pos\\n        if po",
-		"s < self._in_len:\\n            c = self._in_buf[pos]\\n            self._in_pos = pos + 1\\n      ",
-		"      return c\\n        if not self._refill_stdin():\\n            self._files[1].eof = True\\n   ",
-		"         return -1\\n        c = self._in_buf[0]\\n        self._in_pos = 1\\n        return c\\n\\n ",
-		"   def fgetc(self, f):\\n        if f == 1:\\n            return self.getchar()\\n        fo = self",
-		"._fobj(f)\\n        if fo is None:\\n            self._on_error(\"fgetc of bad FILE\")\\n            ",
-		"return -1\\n        if fo.pushback:\\n            return fo.pushback.pop()\\n        if fo.kind in ",
-		"(\"in\", \"out\"):\\n            c = self.getchar()\\n            if c < 0:\\n                fo.eof = ",
-		"True\\n            return c\\n        if fo.fh is None:\\n            self._on_error(\"fgetc of bad ",
-		"FILE\")\\n            return -1\\n        b = fo.fh.read(1)\\n        if not b:\\n            fo.eof ",
-		"= True\\n            return -1\\n        return b[0]\\n\\n    def ungetc(self, c, f):\\n        c = i",
-		"nt(c)\\n        if c == -1:\\n            return -1\\n        fo = self._fobj(f)\\n        if fo is ",
-		"None:\\n            return -1\\n        fo.eof = False\\n        fo.pushback.append(c & 255)\\n     ",
-		"   return c & 255\\n\\n    def fgets(self, s, size, f):\\n        \"\"\"fgets: \\u0441\\u0442\\u0440\\u043",
-		"e\\u043a\\u0430 \\u0446\\u0435\\u043b\\u0438\\u043a\\u043e\\u043c \\u0441\\u0440\\u0435\\u0437\\u0430\\u043c\\u0",
-		"438 \\u0431\\u0443\\u0444\\u0435\\u0440\\u0430 (bytes.find / readline \\u043d\\u0430 C),\\n        \\u0430",
-		" \\u043d\\u0435 \\u043f\\u043e\\u0431\\u0430\\u0439\\u0442\\u043d\\u043e \\u0447\\u0435\\u0440\\u0435\\u0437 fg",
-		"etc. \\u0411\\u0430\\u0439\\u0442\\u044b \\u0438 \\u0444\\u043b\\u0430\\u0433 EOF -- \\u043a\\u0430\\u043a \\u",
-		"0443 \\u043f\\u043e\\u0431\\u0430\\u0439\\u0442\\u043d\\u043e\\u0433\\u043e.\"\"\"\\n        size = int(size)\\",
-		"n        if size <= 0:\\n            return 0\\n        fo = self._fobj(f)\\n        if fo is None:",
-		"\\n            self._on_error(\"fgets of bad FILE\")\\n            return 0\\n        lim = size - 1\\",
-		"n        out = bytearray()\\n        done = False\\n        pb = fo.pushback\\n        while pb and",
-		" len(out) < lim:          # \\u0441\\u043d\\u0430\\u0447\\u0430\\u043b\\u0430 \\u0432\\u043e\\u0437\\u0432\\",
-		"u0440\\u0430\\u0449\\u0451\\u043d\\u043d\\u043e\\u0435 ungetc\\n            c = pb.pop()\\n            ou",
-		"t.append(c)\\n            if c == 10:\\n                done = True\\n                break\\n      ",
-		"  if not done and len(out) < lim:\\n            if fo.kind == \"in\":\\n                while True:\\",
-		"n                    pos, ln = self._in_pos, self._in_len\\n                    if pos >= ln:\\n  ",
-		"                      if not self._refill_stdin():\\n                            fo.eof = True\\n ",
-		"                           break\\n                        continue\\n                    end = po",
-		"s + (lim - len(out))\\n                    if end > ln:\\n                        end = ln\\n      ",
-		"              buf = self._in_buf\\n                    i = buf.find(b\"\\\\n\", pos, end)\\n          ",
-		"          if i >= 0:\\n                        out += buf[pos:i + 1]\\n                        sel",
-		"f._in_pos = i + 1\\n                        break\\n                    out += buf[pos:end]\\n     ",
-		"               self._in_pos = end\\n                    if len(out) >= lim:\\n                    ",
-		"    break\\n            elif fo.kind == \"file\" and fo.fh is not None:\\n                want = lim",
-		" - len(out)\\n                line = fo.fh.readline(want)\\n                if len(line) < want an",
-		"d not line.endswith(b\"\\\\n\"):\\n                    fo.eof = True\\n                out += line\\n  ",
-		"          else:\\n                while len(out) < lim:\\n                    c = self.fgetc(f)\\n ",
-		"                   if c < 0:\\n                        break\\n                    out.append(c)\\n",
-		"                    if c == 10:\\n                        break\\n        if not out:\\n           ",
-		" return 0\\n        out.append(0)\\n        self._write_bytes(s, bytes(out))\\n        return s\\n\\n",
-		"    def fread(self, ptr, size, nmemb, f):\\n        size, nmemb = int(size), int(nmemb)\\n        ",
-		"need = size * nmemb\\n        if need <= 0:\\n            return 0\\n        fo = self._fobj(f)\\n  ",
-		"      if fo is None:\\n            self._on_error(\"fread of bad FILE\")\\n            return 0\\n   ",
-		"     out = bytearray()\\n        while fo.pushback and len(out) < need:\\n            out.append(f",
-		"o.pushback.pop())\\n        rem = need - len(out)\\n        if rem > 0:\\n            if fo.kind in",
-		" (\"in\", \"out\"):\\n                while rem > 0:\\n                    avail = self._in_len - self",
-		"._in_pos\\n                    if avail > 0:\\n                        take = rem if rem < avail e",
-		"lse avail\\n                        out.extend(self._in_buf[self._in_pos : self._in_pos + take])\\",
-		"n                        self._in_pos += take\\n                        rem -= take\\n            ",
-		"        else:\\n                        if not self._refill_stdin():\\n                           ",
-		" fo.eof = True\\n                            break\\n            elif fo.fh is not None:\\n        ",
-		"        data = fo.fh.read(rem)\\n                if len(data) < rem:\\n                    fo.eof ",
-		"= True\\n                out.extend(data)\\n            else:\\n                self._on_error(\"fre",
-		"ad of bad FILE\")\\n        if not out:\\n            return 0\\n        self._write_bytes(ptr, byte",
-		"s(out))\\n        return len(out) // size if size else 0\\n\\n    def fwrite(self, ptr, size, nmemb",
-		", f):\\n        size, nmemb = int(size), int(nmemb)\\n        need = size * nmemb\\n        if need",
-		" <= 0:\\n            return 0\\n        data = self._read_bytes(ptr, need)\\n        self.write_str",
-		"eam(f, data)\\n        return nmemb\\n\\n    def fopen(self, path, mode):\\n        p = self._read_c",
-		"str(path).decode(\"latin1\")\\n        m = self._read_cstr(mode).decode(\"latin1\")\\n        if \"b\" n",
-		"ot in m:\\n            m += \"b\"\\n        try:\\n            fh = open(p, m)\\n        except OSErro",
-		"r as exc:\\n            self._set_errno(exc.errno or 2)\\n            return 0\\n        fid = self",
-		"._next_fid\\n        self._next_fid += 1\\n        self._files[fid] = FileObj(\"file\", fh)\\n       ",
-		" return fid\\n\\n    def fclose(self, f):\\n        fo = self._fobj(f)\\n        if fo is not None a",
-		"nd fo.fh is not None:\\n            fo.fh.close()\\n            fo.fh = None\\n            return 0",
-		"\\n        if fo is not None and fo.kind == \"out\":\\n            self.flush_out()\\n            ret",
-		"urn 0\\n        return -1\\n\\n    def fflush(self, f):\\n        if f == 0 or f is None:\\n         ",
-		"   self.flush_out()\\n            for fo in self._files.values():\\n                if fo.fh is no",
-		"t None:\\n                    try:\\n                        fo.fh.flush()\\n                    ex",
-		"cept OSError:\\n                        pass\\n            return 0\\n        if f == 2:\\n         ",
-		"   self.flush_out()\\n            return 0\\n        if f == 3:\\n            if not self._capture:",
-		"\\n                try:\\n                    sys.stderr.buffer.flush()\\n                except OS",
-		"Error:\\n                    pass\\n            return 0\\n        fo = self._fobj(f)\\n        if f",
-		"o is not None:\\n            if fo.kind == \"out\":\\n                self.flush_out()\\n            ",
-		"elif fo.fh is not None:\\n                try:\\n                    fo.fh.flush()\\n              ",
-		"  except OSError as exc:\\n                    fo.err = True\\n                    self._set_errno",
-		"(exc.errno or 5)\\n                    return -1\\n            return 0\\n        return -1\\n\\n    ",
-		"def fseek(self, f, offset, whence):\\n        fo = self._fobj(f)\\n        if fo is None or fo.fh ",
-		"is None:\\n            self._set_errno(9)\\n            return -1\\n        try:\\n            fo.fh",
-		".seek(int(offset), int(whence))\\n            fo.eof = False\\n            fo.pushback.clear()\\n  ",
-		"          return 0\\n        except OSError as exc:\\n            fo.err = True\\n            self.",
-		"_set_errno(exc.errno or 22)\\n            return -1\\n\\n    def ftell(self, f):\\n        fo = self",
-		"._fobj(f)\\n        if fo is None or fo.fh is None:\\n            self._set_errno(9)\\n            ",
-		"return -1\\n        try:\\n            return int(fo.fh.tell()) - len(fo.pushback)\\n        except",
-		" OSError as exc:\\n            fo.err = True\\n            self._set_errno(exc.errno or 29)\\n     ",
-		"       return -1\\n\\n    def rewind(self, f):\\n        fo = self._fobj(f)\\n        if fo is not N",
-		"one and fo.fh is not None:\\n            try:\\n                fo.fh.seek(0, 0)\\n                ",
-		"fo.eof = False\\n                fo.err = False\\n                fo.pushback.clear()\\n           ",
-		" except OSError:\\n                pass\\n        return 0\\n\\n    def feof(self, f):\\n        fo =",
-		" self._fobj(f)\\n        return 1 if (fo is not None and fo.eof) else 0\\n\\n    def ferror(self, f",
-		"):\\n        fo = self._fobj(f)\\n        return 1 if (fo is not None and fo.err) else 0\\n\\n    de",
-		"f clearerr(self, f):\\n        fo = self._fobj(f)\\n        if fo is not None:\\n            fo.eof",
-		" = False\\n            fo.err = False\\n        return 0\\n\\n    def format(self, fmt, args):\\n    ",
-		"    return format_c(fmt, args, self._read_cstr, mlong=self.mlong, on_error=self._on_error)\\n\\n  ",
-		"  def format_parsed(self, parsed, args):\\n        return format_parsed(parsed, args, self._read_",
-		"cstr, mlong=self.mlong, on_error=self._on_error)\\n\\n    def printf(self, fmt, *args):\\n        r",
-		"eturn self.write_stdout(self.format(fmt, args))\\n\\n    def printf_parsed(self, parsed, *args):\\n",
-		"        return self.write_stdout(self.format_parsed(parsed, args))\\n\\n    def fprintf(self, stre",
-		"am, fmt, *args):\\n        return self.write_stream(stream, self.format(fmt, args))\\n\\n    def fp",
-		"rintf_parsed(self, stream, parsed, *args):\\n        return self.write_stream(stream, self.format",
-		"_parsed(parsed, args))\\n\\n    def sprintf(self, dst, fmt, *args):\\n        data = self.format(fm",
-		"t, args) + b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(data) - 1\\n\\n    d",
-		"ef sprintf_parsed(self, dst, parsed, *args):\\n        data = self.format_parsed(parsed, args) + ",
-		"b\"\\\\x00\"\\n        self._write_bytes(dst, data)\\n        return len(data) - 1\\n\\n    def snprintf",
-		"(self, dst, n, fmt, *args):\\n        data = self.format(fmt, args)\\n        n = int(n)\\n        ",
-		"if n <= 0:\\n            return len(data)\\n        self._write_bytes(dst, data[: n - 1] + b\"\\\\x00",
-		"\")\\n        return len(data)\\n\\n    def snprintf_parsed(self, dst, n, parsed, *args):\\n        d",
-		"ata = self.format_parsed(parsed, args)\\n        n = int(n)\\n        if n <= 0:\\n            retu",
-		"rn len(data)\\n        self._write_bytes(dst, data[: n - 1] + b\"\\\\x00\")\\n        return len(data)",
-		"\\n\\n    def close_files(self):\\n        self.flush_out()\\n        for fo in self._files.values()",
-		":\\n            if fo.fh is not None:\\n                try:\\n                    fo.fh.close()\\n ",
-		"               except Exception:\\n                    pass\\n                fo.fh = None\\n'\n",
+		"_LIBPY_STDIO_SRC = \"import math\\nimport os\\nimport struct\\nimport sys\\nBUF_SIZE = 65536\\nBUFSIZ ",
+		"= 8192\\n_IOFBF, _IOLBF, _IONBF = (0, 1, 2)\\n_FMT_CACHE_MAX = 512\\n_FMT_CACHE = {}\\n_S_F64_PACK =",
+		" struct.Struct('<d').pack\\n_S_U64_UNPACK = struct.Struct('<Q').unpack\\ndef _default_on_error(msg",
+		"):\\n raise RuntimeError(msg)\\ndef _default_set_errno(code):\\n return None\\ndef _detect_block_siz",
+		"e():\\n try:\\n  bs = os.fstat(sys.stdout.fileno()).st_blksize\\n except Exception:\\n  bs = 0\\n ret",
+		"urn bs if bs and bs > 0 else BUFSIZ\\ndef _detect_line_buffered():\\n try:\\n  return bool(sys.stdo",
+		"ut.isatty())\\n except Exception:\\n  return False\\ndef _hex_round_up(raw, prec, lead, frac):\\n if",
+		" prec >= len(raw):\\n  return False\\n digit = raw[prec]\\n if digit < '8':\\n  return False\\n if di",
+		"git > '8' or any((c != '0' for c in raw[prec + 1:])):\\n  return True\\n if prec == 0:\\n  return l",
+		"ead & 1 == 1\\n return int(frac[-1], 16) & 1 == 1\\ndef _hex_float(x, prec, alt):\\n bits = _S_U64_",
+		"UNPACK(_S_F64_PACK(float(x)))[0]\\n bexp = bits >> 52 & 2047\\n mant = bits & (1 << 52) - 1\\n if b",
+		"exp == 0 and mant == 0:\\n  exp = 0\\n  lead = 0\\n  raw = ''\\n elif bexp == 0:\\n  exp = -1022\\n  l",
+		"ead = 0\\n  raw = f'{mant:013x}'\\n else:\\n  exp = bexp - 1023\\n  lead = 1\\n  raw = f'{mant:013x}'",
+		"\\n if prec < 0:\\n  frac = raw.rstrip('0')\\n  if not frac:\\n   return f'0x{lead:x}.p{exp:+d}' if ",
+		"alt else f'0x{lead:x}p{exp:+d}'\\n  return f'0x{lead:x}.{frac}p{exp:+d}'\\n if prec == 0:\\n  round",
+		"_up = _hex_round_up(raw, 0, lead, '')\\n  frac = ''\\n elif len(raw) <= prec:\\n  round_up = False\\",
+		"n  frac = raw + '0' * (prec - len(raw))\\n else:\\n  frac = raw[:prec]\\n  round_up = _hex_round_up",
+		"(raw, prec, lead, frac)\\n if round_up:\\n  if prec == 0:\\n   lead += 1\\n  else:\\n   n = int(frac,",
+		" 16) + 1\\n   if n >= 1 << 4 * prec:\\n    lead += 1\\n    frac = '0' * prec\\n   else:\\n    frac = ",
+		"f'{n:0{prec}x}'\\n if prec == 0:\\n  return f'0x{lead:x}.p{exp:+d}' if alt else f'0x{lead:x}p{exp:",
+		"+d}'\\n return f'0x{lead:x}.{frac}p{exp:+d}'\\ndef _pad_raw(raw, flags, width):\\n if width is None",
+		" or len(raw) >= width:\\n  return raw\\n pad = b' ' * (width - len(raw))\\n return raw + pad if '-'",
+		" in flags else pad + raw\\ndef _pad_num_parts(prefix, body, flags, width, allow_zero):\\n raw = (p",
+		"refix + body).encode('latin1')\\n if width is None or len(raw) >= width:\\n  return raw\\n pad = wi",
+		"dth - len(raw)\\n if '-' in flags:\\n  return raw + b' ' * pad\\n if allow_zero and '0' in flags:\\n",
+		"  return (prefix + '0' * pad + body).encode('latin1')\\n return b' ' * pad + raw\\ndef parse_fmt(r",
+		"aw):\\n if isinstance(raw, str):\\n  raw = raw.encode('latin1')\\n parts = []\\n lit = bytearray()\\n",
+		" i = 0\\n n = len(raw)\\n while i < n:\\n  ch = raw[i]\\n  if ch != 37:\\n   j = raw.find(37, i)\\n   ",
+		"if j < 0:\\n    lit.extend(raw[i:])\\n    break\\n   lit.extend(raw[i:j])\\n   i = j\\n   continue\\n ",
+		" if i + 1 >= n:\\n   lit.append(37)\\n   break\\n  if raw[i + 1] == 37:\\n   lit.append(37)\\n   i +=",
+		" 2\\n   continue\\n  if lit:\\n   parts.append(bytes(lit))\\n   lit.clear()\\n  j = i + 1\\n  flags = ",
+		"''\\n  while j < n and raw[j] in b'-+ #0':\\n   c = chr(raw[j])\\n   if c not in flags:\\n    flags ",
+		"+= c\\n   j += 1\\n  width = None\\n  if j < n and raw[j] == 42:\\n   width = '*'\\n   j += 1\\n  else",
+		":\\n   ws = j\\n   while j < n and 48 <= raw[j] <= 57:\\n    j += 1\\n   if j > ws:\\n    width = int",
+		"(raw[ws:j])\\n  prec = None\\n  if j < n and raw[j] == 46:\\n   j += 1\\n   if j < n and raw[j] == 4",
+		"2:\\n    prec = '*'\\n    j += 1\\n   else:\\n    ps = j\\n    while j < n and 48 <= raw[j] <= 57:\\n ",
+		"    j += 1\\n    prec = int(raw[ps:j]) if j > ps else 0\\n  length = ''\\n  if j + 1 < n and raw[j:",
+		"j + 2] in (b'hh', b'll'):\\n   length = raw[j:j + 2].decode('ascii')\\n   j += 2\\n  elif j < n and",
+		" raw[j] in b'hlLzjt':\\n   length = chr(raw[j])\\n   j += 1\\n  if j >= n:\\n   parts.append(('__tru",
+		"nc__', '', '', None, None))\\n   break\\n  spec = chr(raw[j])\\n  parts.append((spec, length, flags",
+		", width, prec))\\n  i = j + 1\\n if lit:\\n  parts.append(bytes(lit))\\n return tuple(parts)\\ndef fo",
+		"rmat_parsed(parsed, args, read_cstr, mlong=64, on_error=None):\\n if on_error is None:\\n  on_erro",
+		"r = _default_on_error\\n out = bytearray()\\n ai = 0\\n nargs = len(args)\\n for item in parsed:\\n  ",
+		"if isinstance(item, bytes):\\n   out.extend(item)\\n   continue\\n  spec, length, flags, width, pre",
+		"c = item\\n  if spec == '__trunc__':\\n   on_error('truncated format string')\\n   return bytes(out",
+		")\\n  if width == '*':\\n   if ai >= nargs:\\n    on_error(f'missing printf width argument for %{sp",
+		"ec}')\\n    return bytes(out)\\n   w = int(args[ai])\\n   ai += 1\\n   if w < 0:\\n    if '-' not in ",
+		"flags:\\n     flags = flags + '-'\\n    w = -w\\n   width = w\\n  if prec == '*':\\n   if ai >= nargs",
+		":\\n    on_error(f'missing printf precision argument for %{spec}')\\n    return bytes(out)\\n   pr ",
+		"= int(args[ai])\\n   ai += 1\\n   prec = None if pr < 0 else pr\\n  if ai >= nargs:\\n   on_error(f'",
+		"missing printf argument for %{spec}')\\n   return bytes(out)\\n  arg = args[ai]\\n  ai += 1\\n  if s",
+		"pec in ('d', 'i'):\\n   if length == 'hh':\\n    bits = 8\\n   elif length == 'h':\\n    bits = 16\\n",
+		"   elif length in ('ll', 'j'):\\n    bits = 64\\n   elif length in ('l', 'z', 't'):\\n    bits = ml",
+		"ong\\n   else:\\n    bits = 32\\n   mask = (1 << bits) - 1\\n   v = int(arg) & mask\\n   sign_bit = 1",
+		" << bits - 1\\n   if v >= sign_bit:\\n    v -= 1 << bits\\n   if v < 0:\\n    prefix = '-'\\n    av =",
+		" -v\\n   elif '+' in flags:\\n    prefix = '+'\\n    av = v\\n   elif ' ' in flags:\\n    prefix = ' ",
+		"'\\n    av = v\\n   else:\\n    prefix = ''\\n    av = v\\n   if av == 0 and prec == 0:\\n    body = '",
+		"'\\n   else:\\n    body = str(av)\\n    if prec is not None and len(body) < prec:\\n     body = '0' ",
+		"* (prec - len(body)) + body\\n   out.extend(_pad_num_parts(prefix, body, flags, width, allow_zero",
+		"=prec is None))\\n  elif spec in ('u', 'x', 'X', 'o'):\\n   if length == 'hh':\\n    bits = 8\\n   e",
+		"lif length == 'h':\\n    bits = 16\\n   elif length in ('ll', 'j'):\\n    bits = 64\\n   elif length",
+		" in ('l', 'z', 't'):\\n    bits = mlong\\n   else:\\n    bits = 32\\n   v = int(arg) & (1 << bits) -",
+		" 1\\n   if v == 0 and prec == 0:\\n    body = '0' if spec == 'o' and '#' in flags else ''\\n    pre",
+		"fix = ''\\n   else:\\n    if spec == 'u':\\n     body = str(v)\\n     prefix = ''\\n    elif spec == ",
+		"'o':\\n     body = format(v, 'o')\\n     prefix = ''\\n     if prec is not None and len(body) < pre",
+		"c:\\n      body = '0' * (prec - len(body)) + body\\n     if '#' in flags and (not body or body[0] ",
+		"!= '0'):\\n      body = '0' + body\\n    else:\\n     body = format(v, 'x' if spec == 'x' else 'X')",
+		"\\n     if prec is not None and len(body) < prec:\\n      body = '0' * (prec - len(body)) + body\\n",
+		"     prefix = ('0x' if spec == 'x' else '0X') if '#' in flags and v != 0 else ''\\n    if spec ==",
+		" 'u' and prec is not None and (len(body) < prec):\\n     body = '0' * (prec - len(body)) + body\\n",
+		"   out.extend(_pad_num_parts(prefix, body, flags, width, allow_zero=prec is None))\\n  elif spec ",
+		"== 'c':\\n   out.extend(_pad_raw(bytes([int(arg) & 255]), flags, width))\\n  elif spec == 's':\\n  ",
+		" if isinstance(arg, bytes):\\n    data = arg\\n   elif isinstance(arg, str):\\n    data = arg.encod",
+		"e('latin1')\\n   elif arg == 0 or arg is None:\\n    data = b'(null)' if prec is None or prec >= 6",
+		" else b''\\n   else:\\n    data = read_cstr(arg)\\n   if prec is not None:\\n    data = data[:prec]\\",
+		"n   out.extend(_pad_raw(data, flags, width))\\n  elif spec == 'p':\\n   iv = 0 if arg is None else",
+		" int(arg)\\n   if iv == 0:\\n    data = b'(nil)'\\n   else:\\n    data = f'0x{iv & 18446744073709551",
+		"615:x}'.encode('ascii')\\n   out.extend(_pad_raw(data, flags, width))\\n  elif spec in ('f', 'F', ",
+		"'e', 'E', 'g', 'G', 'a', 'A'):\\n   x = float(arg)\\n   upper = spec in ('F', 'E', 'G', 'A')\\n   i",
+		"s_special = False\\n   if x != x:\\n    body = 'NAN' if upper else 'nan'\\n    neg = False\\n    is_",
+		"special = True\\n   elif math.isinf(x):\\n    body = 'INF' if upper else 'inf'\\n    neg = x < 0\\n ",
+		"   is_special = True\\n   else:\\n    neg = x < 0 or (x == 0.0 and math.copysign(1.0, x) < 0)\\n   ",
+		" ax = -x if neg else x\\n    if spec in ('a', 'A'):\\n     body = _hex_float(ax, -1 if prec is Non",
+		"e else prec, '#' in flags)\\n    else:\\n     p = 6 if prec is None else prec\\n     alt = '#' if '",
+		"#' in flags else ''\\n     if spec in ('f', 'F'):\\n      body = format(ax, f'{alt}.{p}f')\\n     e",
+		"lif spec in ('e', 'E'):\\n      body = format(ax, f'{alt}.{p}e')\\n     else:\\n      gp = 1 if p =",
+		"= 0 else p\\n      body = format(ax, f'{alt}.{gp}g')\\n    if upper:\\n     body = body.upper()\\n  ",
+		" if neg:\\n    prefix = '-'\\n   elif '+' in flags:\\n    prefix = '+'\\n   elif ' ' in flags:\\n    ",
+		"prefix = ' '\\n   else:\\n    prefix = ''\\n   if spec in ('a', 'A') and (not is_special):\\n    pre",
+		"fix = prefix + body[:2]\\n    body = body[2:]\\n   out.extend(_pad_num_parts(prefix, body, flags, ",
+		"width, allow_zero=not is_special))\\n  else:\\n   on_error(f'unsupported format %{spec}')\\n   retu",
+		"rn bytes(out)\\n return bytes(out)\\ndef format_c(fmt, args, read_cstr, mlong=64, on_error=None):\\",
+		"n if isinstance(fmt, bytes):\\n  raw = fmt\\n elif isinstance(fmt, str):\\n  raw = fmt.encode('lati",
+		"n1')\\n else:\\n  raw = read_cstr(fmt)\\n parsed = _FMT_CACHE.get(raw)\\n if parsed is None:\\n  pars",
+		"ed = parse_fmt(raw)\\n  if len(_FMT_CACHE) >= _FMT_CACHE_MAX:\\n   _FMT_CACHE.clear()\\n  _FMT_CACH",
+		"E[raw] = parsed\\n return format_parsed(parsed, args, read_cstr, mlong=mlong, on_error=on_error)\\",
+		"nclass FileObj:\\n __slots__ = ('kind', 'fh', 'eof', 'err', 'pushback')\\n def __init__(self, kind",
+		", fh=None):\\n  self.kind = kind\\n  self.fh = fh\\n  self.eof = False\\n  self.err = False\\n  self.",
+		"pushback = []\\nclass Stdio:\\n def __init__(self, read_cstr, read_bytes, write_bytes, *, on_error",
+		"=None, set_errno=None, mlong=64, line_buffered=None, capture=False, stdin_bytes=b'', stdin_strea",
+		"m=None):\\n  self._read_cstr = read_cstr\\n  self._read_bytes = read_bytes\\n  self._write_bytes = ",
+		"write_bytes\\n  self._on_error = on_error if on_error is not None else _default_on_error\\n  self.",
+		"_set_errno = set_errno if set_errno is not None else _default_set_errno\\n  self.mlong = 32 if ml",
+		"ong == 32 else 64\\n  self._capture = bool(capture)\\n  self._lb = _detect_line_buffered() if line",
+		"_buffered is None else bool(line_buffered)\\n  self._bs = BUF_SIZE if self._capture else _detect_",
+		"block_size()\\n  self._out = bytearray()\\n  self.out_captured = bytearray()\\n  self.err_captured ",
+		"= bytearray()\\n  self._in_buf = bytes(stdin_bytes) if stdin_bytes else b''\\n  self._in_pos = 0\\n",
+		"  self._in_len = len(self._in_buf)\\n  self._stdin_stream = stdin_stream\\n  self.cstdin = 1\\n  se",
+		"lf.stdout = 2\\n  self.stderr = 3\\n  self._files = {1: FileObj('in'), 2: FileObj('out'), 3: FileO",
+		"bj('err')}\\n  self._next_fid = 4\\n def set_line_buffered(self, on=True):\\n  self._lb = bool(on)\\",
+		"n def reset_streams(self, *, stdin_bytes=b'', stdin_stream=None, capture=None, line_buffered=Non",
+		"e):\\n  self.close_files()\\n  self._out.clear()\\n  self.out_captured.clear()\\n  self.err_captured",
+		".clear()\\n  self._in_buf = bytes(stdin_bytes) if stdin_bytes else b''\\n  self._in_pos = 0\\n  sel",
+		"f._in_len = len(self._in_buf)\\n  self._stdin_stream = stdin_stream\\n  if capture is not None:\\n ",
+		"  self._capture = bool(capture)\\n  if line_buffered is not None:\\n   self._lb = bool(line_buffer",
+		"ed)\\n  elif not self._capture:\\n   self._lb = _detect_line_buffered()\\n  self._bs = BUF_SIZE if ",
+		"self._capture else _detect_block_size()\\n  self._files = {1: FileObj('in'), 2: FileObj('out'), 3",
+		": FileObj('err')}\\n  self._next_fid = 4\\n def setvbuf(self, f, buf, mode, size):\\n  mode = int(m",
+		"ode)\\n  if mode not in (_IOFBF, _IOLBF, _IONBF):\\n   return -1\\n  fo = self._fobj(f)\\n  if fo is",
+		" None:\\n   return -1\\n  if f == 2 or fo.kind == 'out':\\n   self.flush_out()\\n   if mode == _IONB",
+		"F:\\n    self._lb, self._bs = (False, 1)\\n   else:\\n    self._lb = mode == _IOLBF\\n    size = int",
+		"(size)\\n    if buf and size > 0:\\n     self._bs = size\\n    elif self._bs <= 1:\\n     self._bs =",
+		" BUF_SIZE if self._capture else _detect_block_size()\\n  return 0\\n def setbuf(self, f, buf):\\n  ",
+		"return self.setvbuf(f, buf, _IOFBF if buf else _IONBF, BUFSIZ if buf else 0)\\n def setlinebuf(se",
+		"lf, f):\\n  return self.setvbuf(f, 0, _IOLBF, 0)\\n def _fobj(self, f):\\n  if isinstance(f, int):\\",
+		"n   return self._files.get(f)\\n  if isinstance(f, FileObj):\\n   return f\\n  return None\\n def fl",
+		"ush_out(self):\\n  out = self._out\\n  if not out:\\n   return\\n  if self._capture:\\n   self.out_ca",
+		"ptured.extend(out)\\n   del out[:]\\n   return\\n  try:\\n   sys.stdout.buffer.write(out)\\n   sys.st",
+		"dout.buffer.flush()\\n  except BrokenPipeError:\\n   del out[:]\\n   try:\\n    fd = sys.stdout.file",
+		"no()\\n    dn = os.open(os.devnull, os.O_WRONLY)\\n    os.dup2(dn, fd)\\n    os.close(dn)\\n   excep",
+		"t Exception:\\n    pass\\n   sys.exit(141)\\n  del out[:]\\n def raw_write(self, fd, data):\\n  if fd",
+		" == 1 or fd == 2:\\n   if self._capture:\\n    (self.out_captured if fd == 1 else self.err_capture",
+		"d).extend(data)\\n    return len(data)\\n   try:\\n    return os.write((sys.stdout if fd == 1 else ",
+		"sys.stderr).fileno(), data)\\n   except BrokenPipeError:\\n    if fd == 1:\\n     del self._out[:]\\",
+		"n     sys.exit(141)\\n    return -1\\n  return os.write(fd, data)\\n def raw_read(self, fd, n):\\n  ",
+		"if fd != 0:\\n   return os.read(fd, n)\\n  out = bytearray()\\n  pb = self._files[1].pushback\\n  wh",
+		"ile pb and len(out) < n:\\n   out.append(pb.pop())\\n  if len(out) < n and self._in_pos < self._in",
+		"_len:\\n   take = min(n - len(out), self._in_len - self._in_pos)\\n   out += self._in_buf[self._in",
+		"_pos:self._in_pos + take]\\n   self._in_pos += take\\n  if out:\\n   return bytes(out)\\n  if self._",
+		"out:\\n   self.flush_out()\\n  stream = self._stdin_stream\\n  if stream is not None:\\n   read1 = g",
+		"etattr(stream, 'read1', None)\\n   data = read1(n) if read1 is not None else stream.read(n)\\n   r",
+		"eturn bytes(data or b'')\\n  if self._capture:\\n   return b''\\n  return os.read(0, n)\\n def raw_o",
+		"pen(self, path, flags, mode):\\n  return os.open(path, flags, mode)\\n def raw_close(self, fd):\\n ",
+		" if fd <= 2:\\n   return 0\\n  os.close(fd)\\n  return 0\\n def write_stdout(self, data):\\n  out = s",
+		"elf._out\\n  out.extend(data)\\n  if self._lb and 10 in data or len(out) >= self._bs:\\n   self.flu",
+		"sh_out()\\n  return len(data)\\n def write_stderr(self, data):\\n  if self._out:\\n   self.flush_out",
+		"()\\n  if self._capture:\\n   self.err_captured.extend(data)\\n   return len(data)\\n  try:\\n   sys.",
+		"stderr.buffer.write(data)\\n   sys.stderr.buffer.flush()\\n  except BrokenPipeError:\\n   pass\\n  r",
+		"eturn len(data)\\n def write_stream(self, dest, data):\\n  if dest == 2:\\n   return self.write_std",
+		"out(data)\\n  if dest == 3:\\n   return self.write_stderr(data)\\n  fo = self._fobj(dest)\\n  if fo ",
+		"is None:\\n   self._on_error('bad FILE*')\\n   return 0\\n  if fo.kind == 'out':\\n   return self.wr",
+		"ite_stdout(data)\\n  if fo.kind == 'err':\\n   return self.write_stderr(data)\\n  if fo.kind == 'fi",
+		"le' and fo.fh is not None:\\n   fo.fh.write(data)\\n   return len(data)\\n  self._on_error('bad FIL",
+		"E*')\\n  return 0\\n def putchar(self, c):\\n  b = int(c) & 255\\n  out = self._out\\n  out.append(b)",
+		"\\n  if self._lb and b == 10 or len(out) >= self._bs:\\n   self.flush_out()\\n  return b\\n def fput",
+		"c(self, c, f):\\n  b = int(c) & 255\\n  if f == 2:\\n   out = self._out\\n   out.append(b)\\n   if se",
+		"lf._lb and b == 10 or len(out) >= self._bs:\\n    self.flush_out()\\n   return b\\n  self.write_str",
+		"eam(f, bytes([b]))\\n  return b\\n def puts(self, s):\\n  data = self._read_cstr(s) + b'\\\\n'\\n  sel",
+		"f.write_stdout(data)\\n  return 0\\n def puts_lit(self, data):\\n  self.write_stdout(data)\\n  retur",
+		"n 0\\n def fputs(self, s, f):\\n  data = self._read_cstr(s)\\n  self.write_stream(f, data)\\n  retur",
+		"n 0\\n def fputs_lit(self, data, f):\\n  self.write_stream(f, data)\\n  return 0\\n def _refill_stdi",
+		"n(self):\\n  if self._out:\\n   self.flush_out()\\n  stream = self._stdin_stream\\n  if stream is No",
+		"ne:\\n   return False\\n  read1 = getattr(stream, 'read1', None)\\n  buf = read1(BUF_SIZE) if read1",
+		" is not None else stream.read(BUF_SIZE)\\n  if not buf:\\n   self._stdin_stream = None\\n   self._i",
+		"n_buf = b''\\n   self._in_pos = 0\\n   self._in_len = 0\\n   return False\\n  self._in_buf = buf if ",
+		"isinstance(buf, bytes) else bytes(buf)\\n  self._in_pos = 0\\n  self._in_len = len(self._in_buf)\\n",
+		"  return True\\n def getchar(self):\\n  pb = self._files[1].pushback\\n  if pb:\\n   return pb.pop()",
+		"\\n  pos = self._in_pos\\n  if pos < self._in_len:\\n   c = self._in_buf[pos]\\n   self._in_pos = po",
+		"s + 1\\n   return c\\n  if not self._refill_stdin():\\n   self._files[1].eof = True\\n   return -1\\n",
+		"  c = self._in_buf[0]\\n  self._in_pos = 1\\n  return c\\n def fgetc(self, f):\\n  if f == 1:\\n   re",
+		"turn self.getchar()\\n  fo = self._fobj(f)\\n  if fo is None:\\n   self._on_error('fgetc of bad FIL",
+		"E')\\n   return -1\\n  if fo.pushback:\\n   return fo.pushback.pop()\\n  if fo.kind in ('in', 'out')",
+		":\\n   c = self.getchar()\\n   if c < 0:\\n    fo.eof = True\\n   return c\\n  if fo.fh is None:\\n   ",
+		"self._on_error('fgetc of bad FILE')\\n   return -1\\n  b = fo.fh.read(1)\\n  if not b:\\n   fo.eof =",
+		" True\\n   return -1\\n  return b[0]\\n def ungetc(self, c, f):\\n  c = int(c)\\n  if c == -1:\\n   re",
+		"turn -1\\n  fo = self._fobj(f)\\n  if fo is None:\\n   return -1\\n  fo.eof = False\\n  fo.pushback.a",
+		"ppend(c & 255)\\n  return c & 255\\n def fgets(self, s, size, f):\\n  size = int(size)\\n  if size <",
+		"= 0:\\n   return 0\\n  fo = self._fobj(f)\\n  if fo is None:\\n   self._on_error('fgets of bad FILE'",
+		")\\n   return 0\\n  lim = size - 1\\n  out = bytearray()\\n  done = False\\n  pb = fo.pushback\\n  whi",
+		"le pb and len(out) < lim:\\n   c = pb.pop()\\n   out.append(c)\\n   if c == 10:\\n    done = True\\n ",
+		"   break\\n  if not done and len(out) < lim:\\n   if fo.kind == 'in':\\n    while True:\\n     pos, ",
+		"ln = (self._in_pos, self._in_len)\\n     if pos >= ln:\\n      if not self._refill_stdin():\\n     ",
+		"  fo.eof = True\\n       break\\n      continue\\n     end = pos + (lim - len(out))\\n     if end > ",
+		"ln:\\n      end = ln\\n     buf = self._in_buf\\n     i = buf.find(b'\\\\n', pos, end)\\n     if i >= ",
+		"0:\\n      out += buf[pos:i + 1]\\n      self._in_pos = i + 1\\n      break\\n     out += buf[pos:en",
+		"d]\\n     self._in_pos = end\\n     if len(out) >= lim:\\n      break\\n   elif fo.kind == 'file' an",
+		"d fo.fh is not None:\\n    want = lim - len(out)\\n    line = fo.fh.readline(want)\\n    if len(lin",
+		"e) < want and (not line.endswith(b'\\\\n')):\\n     fo.eof = True\\n    out += line\\n   else:\\n    w",
+		"hile len(out) < lim:\\n     c = self.fgetc(f)\\n     if c < 0:\\n      break\\n     out.append(c)\\n ",
+		"    if c == 10:\\n      break\\n  if not out:\\n   return 0\\n  out.append(0)\\n  self._write_bytes(s",
+		", bytes(out))\\n  return s\\n def fread(self, ptr, size, nmemb, f):\\n  size, nmemb = (int(size), i",
+		"nt(nmemb))\\n  need = size * nmemb\\n  if need <= 0:\\n   return 0\\n  fo = self._fobj(f)\\n  if fo i",
+		"s None:\\n   self._on_error('fread of bad FILE')\\n   return 0\\n  out = bytearray()\\n  while fo.pu",
+		"shback and len(out) < need:\\n   out.append(fo.pushback.pop())\\n  rem = need - len(out)\\n  if rem",
+		" > 0:\\n   if fo.kind in ('in', 'out'):\\n    while rem > 0:\\n     avail = self._in_len - self._in",
+		"_pos\\n     if avail > 0:\\n      take = rem if rem < avail else avail\\n      out.extend(self._in_",
+		"buf[self._in_pos:self._in_pos + take])\\n      self._in_pos += take\\n      rem -= take\\n     elif",
+		" not self._refill_stdin():\\n      fo.eof = True\\n      break\\n   elif fo.fh is not None:\\n    da",
+		"ta = fo.fh.read(rem)\\n    if len(data) < rem:\\n     fo.eof = True\\n    out.extend(data)\\n   else",
+		":\\n    self._on_error('fread of bad FILE')\\n  if not out:\\n   return 0\\n  self._write_bytes(ptr,",
+		" bytes(out))\\n  return len(out) // size if size else 0\\n def fwrite(self, ptr, size, nmemb, f):\\",
+		"n  size, nmemb = (int(size), int(nmemb))\\n  need = size * nmemb\\n  if need <= 0:\\n   return 0\\n ",
+		" data = self._read_bytes(ptr, need)\\n  self.write_stream(f, data)\\n  return nmemb\\n def fopen(se",
+		"lf, path, mode):\\n  p = self._read_cstr(path).decode('latin1')\\n  m = self._read_cstr(mode).deco",
+		"de('latin1')\\n  if 'b' not in m:\\n   m += 'b'\\n  try:\\n   fh = open(p, m)\\n  except OSError as e",
+		"xc:\\n   self._set_errno(exc.errno or 2)\\n   return 0\\n  fid = self._next_fid\\n  self._next_fid +",
+		"= 1\\n  self._files[fid] = FileObj('file', fh)\\n  return fid\\n def fdopen(self, fd, mode):\\n  m =",
+		" self._read_cstr(mode).decode('latin1') if not isinstance(mode, str) else mode\\n  if 'b' not in ",
+		"m:\\n   m += 'b'\\n  fd = int(fd)\\n  if fd in (0, 1, 2):\\n   return {0: 1, 1: 2, 2: 3}[fd]\\n  try:",
+		"\\n   fh = os.fdopen(fd, m)\\n  except OSError as exc:\\n   self._set_errno(exc.errno or 9)\\n   ret",
+		"urn 0\\n  fid = self._next_fid\\n  self._next_fid += 1\\n  self._files[fid] = FileObj('file', fh)\\n",
+		"  return fid\\n def fclose(self, f):\\n  fo = self._fobj(f)\\n  if fo is not None and fo.fh is not ",
+		"None:\\n   fo.fh.close()\\n   fo.fh = None\\n   return 0\\n  if fo is not None and fo.kind == 'out':",
+		"\\n   self.flush_out()\\n   return 0\\n  return -1\\n def fflush(self, f):\\n  if f == 0 or f is None",
+		":\\n   self.flush_out()\\n   for fo in self._files.values():\\n    if fo.fh is not None:\\n     try:",
+		"\\n      fo.fh.flush()\\n     except OSError:\\n      pass\\n   return 0\\n  if f == 2:\\n   self.flus",
+		"h_out()\\n   return 0\\n  if f == 3:\\n   if not self._capture:\\n    try:\\n     sys.stderr.buffer.f",
+		"lush()\\n    except OSError:\\n     pass\\n   return 0\\n  fo = self._fobj(f)\\n  if fo is not None:\\",
+		"n   if fo.kind == 'out':\\n    self.flush_out()\\n   elif fo.fh is not None:\\n    try:\\n     fo.fh",
+		".flush()\\n    except OSError as exc:\\n     fo.err = True\\n     self._set_errno(exc.errno or 5)\\n",
+		"     return -1\\n   return 0\\n  return -1\\n def fseek(self, f, offset, whence):\\n  fo = self._fob",
+		"j(f)\\n  if fo is None or fo.fh is None:\\n   self._set_errno(9)\\n   return -1\\n  try:\\n   fo.fh.s",
+		"eek(int(offset), int(whence))\\n   fo.eof = False\\n   fo.pushback.clear()\\n   return 0\\n  except ",
+		"OSError as exc:\\n   fo.err = True\\n   self._set_errno(exc.errno or 22)\\n   return -1\\n def ftell",
+		"(self, f):\\n  fo = self._fobj(f)\\n  if fo is None or fo.fh is None:\\n   self._set_errno(9)\\n   r",
+		"eturn -1\\n  try:\\n   return int(fo.fh.tell()) - len(fo.pushback)\\n  except OSError as exc:\\n   f",
+		"o.err = True\\n   self._set_errno(exc.errno or 29)\\n   return -1\\n def rewind(self, f):\\n  fo = s",
+		"elf._fobj(f)\\n  if fo is not None and fo.fh is not None:\\n   try:\\n    fo.fh.seek(0, 0)\\n    fo.",
+		"eof = False\\n    fo.err = False\\n    fo.pushback.clear()\\n   except OSError:\\n    pass\\n  return",
+		" 0\\n def feof(self, f):\\n  fo = self._fobj(f)\\n  return 1 if fo is not None and fo.eof else 0\\n ",
+		"def ferror(self, f):\\n  fo = self._fobj(f)\\n  return 1 if fo is not None and fo.err else 0\\n def",
+		" clearerr(self, f):\\n  fo = self._fobj(f)\\n  if fo is not None:\\n   fo.eof = False\\n   fo.err = ",
+		"False\\n  return 0\\n def format(self, fmt, args):\\n  return format_c(fmt, args, self._read_cstr, ",
+		"mlong=self.mlong, on_error=self._on_error)\\n def format_parsed(self, parsed, args):\\n  return fo",
+		"rmat_parsed(parsed, args, self._read_cstr, mlong=self.mlong, on_error=self._on_error)\\n def prin",
+		"tf(self, fmt, *args):\\n  return self.write_stdout(self.format(fmt, args))\\n def printf_parsed(se",
+		"lf, parsed, *args):\\n  return self.write_stdout(self.format_parsed(parsed, args))\\n def fprintf(",
+		"self, stream, fmt, *args):\\n  return self.write_stream(stream, self.format(fmt, args))\\n def fpr",
+		"intf_parsed(self, stream, parsed, *args):\\n  return self.write_stream(stream, self.format_parsed",
+		"(parsed, args))\\n def sprintf(self, dst, fmt, *args):\\n  data = self.format(fmt, args) + b'\\\\x00",
+		"'\\n  self._write_bytes(dst, data)\\n  return len(data) - 1\\n def sprintf_parsed(self, dst, parsed",
+		", *args):\\n  data = self.format_parsed(parsed, args) + b'\\\\x00'\\n  self._write_bytes(dst, data)\\",
+		"n  return len(data) - 1\\n def snprintf(self, dst, n, fmt, *args):\\n  data = self.format(fmt, arg",
+		"s)\\n  n = int(n)\\n  if n <= 0:\\n   return len(data)\\n  self._write_bytes(dst, data[:n - 1] + b'\\",
+		"\\x00')\\n  return len(data)\\n def snprintf_parsed(self, dst, n, parsed, *args):\\n  data = self.fo",
+		"rmat_parsed(parsed, args)\\n  n = int(n)\\n  if n <= 0:\\n   return len(data)\\n  self._write_bytes(",
+		"dst, data[:n - 1] + b'\\\\x00')\\n  return len(data)\\n def close_files(self):\\n  self.flush_out()\\n",
+		"  for fo in self._files.values():\\n   if fo.fh is not None:\\n    try:\\n     fo.fh.close()\\n    e",
+		"xcept Exception:\\n     pass\\n    fo.fh = None\\n\"\n",
+		0
+	};
+	int i;
+	for (i = 0; src[i]; i++)
+		fputs(src[i], stdout);
+}
+/* libpy/libc.py (15242 B) sha256:ef8fa00a0231995d */
+static void emit_libpy_libc(void)
+{
+	static const char *src[] = {
+		"_LIBPY_LIBC_SRC = \"import os\\nimport struct\\nimport time as _time\\nCLOCKS_PER_SEC = 1000000\\n_TM",
+		" = struct.Struct('<9i4xqQ')\\nTM_SIZE = _TM.size\\n_WS = b' \\\\t\\\\n\\\\x0b\\\\x0c\\\\r'\\nclass Libc:\\n de",
+		"f __init__(self, stdio, read_cstr, read_bytes, write_bytes, alloc_static, malloc, exit_noflush, ",
+		"*, mlong=64, set_errno=None):\\n  self.stdio = stdio\\n  self._rc = read_cstr\\n  self._rb = read_b",
+		"ytes\\n  self._wb = write_bytes\\n  self._alloc_static = alloc_static\\n  self._malloc = malloc\\n  ",
+		"self._exit_noflush = exit_noflush\\n  self.mlong = 32 if mlong == 32 else 64\\n  self._set_errno =",
+		" set_errno if set_errno is not None else lambda e: None\\n  self._tm_buf = 0\\n  self._asc_buf = 0",
+		"\\n  self._zones = {}\\n  self._tok = 0\\n def _err(self, exc):\\n  self._set_errno(getattr(exc, 'er",
+		"rno', None) or 5)\\n  return -1\\n def _wint(self, p, val, size, signed):\\n  fmt = {1: 'b', 2: 'h'",
+		", 4: 'i', 8: 'q'}[size]\\n  if not signed:\\n   fmt = fmt.upper()\\n  bits = size * 8\\n  val = int(",
+		"val) & (1 << bits) - 1\\n  if signed and val >> bits - 1:\\n   val -= 1 << bits\\n  self._wb(p, str",
+		"uct.pack('<' + fmt, val))\\n def _rint(self, p, size, signed):\\n  fmt = {1: 'b', 2: 'h', 4: 'i', ",
+		"8: 'q'}[size]\\n  return struct.unpack('<' + (fmt if signed else fmt.upper()), self._rb(p, size))",
+		"[0]\\n def _vscan(self, getc, ungetc, fmt, ptrs):\\n  f = fmt\\n  nf = len(f)\\n  fi = 0\\n  ai = 0\\n",
+		"  assigned = 0\\n  consumed = 0\\n  convs = 0\\n  peek = [None]\\n  def get():\\n   nonlocal consumed",
+		"\\n   if peek[0] is not None:\\n    c = peek[0]\\n    peek[0] = None\\n   else:\\n    c = getc()\\n   ",
+		"if c >= 0:\\n    consumed += 1\\n   return c\\n  def unget(c):\\n   nonlocal consumed\\n   if c >= 0:",
+		"\\n    peek[0] = c\\n    consumed -= 1\\n  def skip_ws():\\n   c = get()\\n   while c >= 0 and c in _",
+		"WS:\\n    c = get()\\n   unget(c)\\n   return c\\n  def done(failed_input):\\n   if peek[0] is not No",
+		"ne:\\n    ungetc(peek[0])\\n   if failed_input and convs == 0:\\n    return -1\\n   return assigned\\",
+		"n  while fi < nf:\\n   ch = f[fi]\\n   if ch in _WS:\\n    while fi < nf and f[fi] in _WS:\\n     fi",
+		" += 1\\n    skip_ws()\\n    continue\\n   if ch != 37:\\n    c = get()\\n    if c < 0:\\n     return d",
+		"one(True)\\n    if c != ch:\\n     unget(c)\\n     return done(False)\\n    fi += 1\\n    continue\\n ",
+		"  fi += 1\\n   if fi < nf and f[fi] == 37:\\n    c = skip_ws()\\n    c = get()\\n    if c != 37:\\n  ",
+		"   unget(c)\\n     return done(c < 0)\\n    fi += 1\\n    continue\\n   suppress = False\\n   if fi <",
+		" nf and f[fi] == 42:\\n    suppress = True\\n    fi += 1\\n   width = 0\\n   while fi < nf and 48 <=",
+		" f[fi] <= 57:\\n    width = width * 10 + f[fi] - 48\\n    fi += 1\\n   length = b''\\n   if f[fi:fi ",
+		"+ 2] in (b'hh', b'll'):\\n    length = f[fi:fi + 2]\\n    fi += 2\\n   elif fi < nf and f[fi] in b'",
+		"hlLjzt':\\n    length = f[fi:fi + 1]\\n    fi += 1\\n   if fi >= nf:\\n    return done(False)\\n   co",
+		"nv = f[fi]\\n   fi += 1\\n   def dst():\\n    nonlocal ai\\n    p = ptrs[ai] if ai < len(ptrs) else ",
+		"0\\n    ai += 1\\n    return p\\n   if conv == 110:\\n    if not suppress:\\n     self._store_int(dst",
+		"(), consumed, length, True)\\n    continue\\n   if conv in b'diouxXp':\\n    c = skip_ws()\\n    if ",
+		"c < 0:\\n     return done(True)\\n    lim = width or 1 << 30\\n    s = bytearray()\\n    c = get()\\n",
+		"    if c in (43, 45) and len(s) < lim:\\n     s.append(c)\\n     c = get()\\n    base = {100: 10, 1",
+		"17: 10, 111: 8, 120: 16, 88: 16, 112: 16, 105: 0}[conv]\\n    if base in (0, 16) and c == 48 and ",
+		"(len(s) < lim):\\n     s.append(c)\\n     c = get()\\n     if c in (120, 88) and len(s) < lim:\\n   ",
+		"   s.append(c)\\n      c = get()\\n      base = 16\\n     elif base == 0:\\n      base = 8\\n    if b",
+		"ase == 0:\\n     base = 10\\n    digs = b'01234567' if base == 8 else b'0123456789abcdefABCDEF' if",
+		" base == 16 else b'0123456789'\\n    while c >= 0 and c in digs and (len(s) < lim):\\n     s.appen",
+		"d(c)\\n     c = get()\\n    unget(c)\\n    body = bytes(s).lstrip(b'+-')\\n    if body[:2].lower() =",
+		"= b'0x':\\n     body = body[2:]\\n    if not body and (not bytes(s).lstrip(b'+-').startswith(b'0')",
+		"):\\n     return done(False)\\n    v = int(body or b'0', base)\\n    if s[:1] == b'-':\\n     v = -v",
+		"\\n    convs += 1\\n    if not suppress:\\n     if conv == 112:\\n      self._wint(dst(), v, 8, Fals",
+		"e)\\n     else:\\n      self._store_int(dst(), v, length, conv in b'di')\\n     assigned += 1\\n    ",
+		"continue\\n   if conv in b'eEfFgGaA':\\n    c = skip_ws()\\n    if c < 0:\\n     return done(True)\\n",
+		"    lim = width or 1 << 30\\n    s = bytearray()\\n    c = get()\\n    if c in (43, 45):\\n     s.ap",
+		"pend(c)\\n     c = get()\\n    word = bytearray()\\n    while c >= 0 and (65 <= c <= 90 or 97 <= c ",
+		"<= 122) and (len(word) < 8) and (not 48 <= c <= 57):\\n     if not word and c in b'eE':\\n      br",
+		"eak\\n     word.append(c)\\n     c = get()\\n    lw = bytes(word).lower()\\n    if lw:\\n     if lw.s",
+		"tartswith(b'inf') or lw.startswith(b'nan'):\\n      unget(c)\\n      v = float(bytes(s) + lw[:3])\\",
+		"n     else:\\n      unget(c)\\n      return done(False)\\n    else:\\n     seen = False\\n     while ",
+		"c >= 0 and 48 <= c <= 57 and (len(s) < lim):\\n      s.append(c)\\n      c = get()\\n      seen = T",
+		"rue\\n     if c == 46 and len(s) < lim:\\n      s.append(c)\\n      c = get()\\n      while c >= 0 a",
+		"nd 48 <= c <= 57 and (len(s) < lim):\\n       s.append(c)\\n       c = get()\\n       seen = True\\n",
+		"     if seen and c in (101, 69) and (len(s) < lim):\\n      s.append(c)\\n      c = get()\\n      i",
+		"f c in (43, 45):\\n       s.append(c)\\n       c = get()\\n      while c >= 0 and 48 <= c <= 57 and",
+		" (len(s) < lim):\\n       s.append(c)\\n       c = get()\\n     unget(c)\\n     if not seen:\\n      ",
+		"return done(False)\\n     t = bytes(s)\\n     if t[-1:] in (b'e', b'E', b'+', b'-') and len(t) > 1",
+		":\\n      t = t.rstrip(b'+-').rstrip(b'eE')\\n     v = float(t)\\n    convs += 1\\n    if not suppre",
+		"ss:\\n     p = dst()\\n     if length in (b'l', b'L'):\\n      self._wb(p, struct.pack('<d', v))\\n ",
+		"    else:\\n      self._wb(p, struct.pack('<f', v))\\n     assigned += 1\\n    continue\\n   if conv",
+		" == 115:\\n    c = skip_ws()\\n    if c < 0:\\n     return done(True)\\n    lim = width or 1 << 30\\n",
+		"    s = bytearray()\\n    c = get()\\n    while c >= 0 and c not in _WS and (len(s) < lim):\\n     ",
+		"s.append(c)\\n     c = get()\\n    unget(c)\\n    convs += 1\\n    if not suppress:\\n     self._wb(d",
+		"st(), bytes(s) + b'\\\\x00')\\n     assigned += 1\\n    continue\\n   if conv == 99:\\n    n = width o",
+		"r 1\\n    s = bytearray()\\n    while len(s) < n:\\n     c = get()\\n     if c < 0:\\n      break\\n  ",
+		"   s.append(c)\\n    if not s:\\n     return done(True)\\n    convs += 1\\n    if not suppress:\\n   ",
+		"  self._wb(dst(), bytes(s))\\n     assigned += 1\\n    continue\\n   if conv == 91:\\n    neg = Fals",
+		"e\\n    if fi < nf and f[fi] == 94:\\n     neg = True\\n     fi += 1\\n    members = set()\\n    firs",
+		"t = True\\n    while fi < nf and (first or f[fi] != 93):\\n     a = f[fi]\\n     if fi + 2 < nf and",
+		" f[fi + 1] == 45 and (f[fi + 2] != 93):\\n      members.update(range(a, f[fi + 2] + 1))\\n      fi",
+		" += 3\\n     else:\\n      members.add(a)\\n      fi += 1\\n     first = False\\n    fi += 1\\n    lim",
+		" = width or 1 << 30\\n    s = bytearray()\\n    c = get()\\n    while c >= 0 and (c in members) != ",
+		"neg and (len(s) < lim):\\n     s.append(c)\\n     c = get()\\n    unget(c)\\n    if not s:\\n     ret",
+		"urn done(c < 0)\\n    convs += 1\\n    if not suppress:\\n     self._wb(dst(), bytes(s) + b'\\\\x00')",
+		"\\n     assigned += 1\\n    continue\\n   return done(False)\\n  return done(False)\\n def _store_int",
+		"(self, p, v, length, signed):\\n  if length == b'hh':\\n   size = 1\\n  elif length == b'h':\\n   si",
+		"ze = 2\\n  elif length in (b'l', b'z', b't', b'j'):\\n   size = 8 if self.mlong == 64 or length in",
+		" (b'j', b'z', b't') else 4\\n  elif length in (b'll', b'L'):\\n   size = 8\\n  else:\\n   size = 4\\n",
+		"  self._wint(p, v, size, signed)\\n def _fmt_bytes(self, fmt):\\n  if isinstance(fmt, (bytes, byte",
+		"array)):\\n   return bytes(fmt)\\n  if isinstance(fmt, str):\\n   return fmt.encode('latin1')\\n  re",
+		"turn self._rc(fmt)\\n def fscanf(self, f, fmt, *ptrs):\\n  st = self.stdio\\n  return self._vscan(l",
+		"ambda: st.fgetc(f), lambda c: st.ungetc(c, f), self._fmt_bytes(fmt), ptrs)\\n def scanf(self, fmt",
+		", *ptrs):\\n  return self.fscanf(1, fmt, *ptrs)\\n def sscanf(self, src, fmt, *ptrs):\\n  data = se",
+		"lf._rc(src)\\n  pos = [0]\\n  def getc():\\n   i = pos[0]\\n   if i >= len(data):\\n    return -1\\n  ",
+		" pos[0] = i + 1\\n   return data[i]\\n  def ungetc(c):\\n   pos[0] -= 1\\n  return self._vscan(getc,",
+		" ungetc, self._fmt_bytes(fmt), ptrs)\\n def gets(self, s):\\n  st = self.stdio\\n  out = bytearray(",
+		")\\n  c = st.fgetc(1)\\n  if c < 0:\\n   return 0\\n  while c >= 0 and c != 10:\\n   out.append(c)\\n ",
+		"  c = st.fgetc(1)\\n  self._wb(s, bytes(out) + b'\\\\x00')\\n  return s\\n def time(self, tloc=0):\\n ",
+		" t = int(_time.time())\\n  if tloc:\\n   self._wint(tloc, t, 8, True)\\n  return t\\n def clock(self",
+		"):\\n  return int(_time.process_time() * CLOCKS_PER_SEC)\\n def difftime(self, a, b):\\n  return fl",
+		"oat(int(a) - int(b))\\n def _zone(self, name):\\n  p = self._zones.get(name)\\n  if p is None:\\n   ",
+		"b = name.encode('latin1', 'replace') + b'\\\\x00'\\n   p = self._alloc_static(len(b))\\n   self._wb(",
+		"p, b)\\n   self._zones[name] = p\\n  return p\\n def _put_tm(self, p, st):\\n  wday = (st.tm_wday + ",
+		"1) % 7\\n  self._wb(p, _TM.pack(st.tm_sec, st.tm_min, st.tm_hour, st.tm_mday, st.tm_mon - 1, st.t",
+		"m_year - 1900, wday, st.tm_yday - 1, max(st.tm_isdst, 0), int(getattr(st, 'tm_gmtoff', 0) or 0),",
+		" self._zone(getattr(st, 'tm_zone', '') or '')))\\n  return p\\n def _get_tm(self, p):\\n  v = _TM.u",
+		"npack(self._rb(p, TM_SIZE))\\n  return v\\n def _tm_static(self):\\n  if not self._tm_buf:\\n   self",
+		"._tm_buf = self._alloc_static(TM_SIZE)\\n  return self._tm_buf\\n def localtime(self, timep):\\n  r",
+		"eturn self._put_tm(self._tm_static(), _time.localtime(self._rint(timep, 8, True)))\\n def gmtime(",
+		"self, timep):\\n  return self._put_tm(self._tm_static(), _time.gmtime(self._rint(timep, 8, True))",
+		")\\n def localtime_r(self, timep, res):\\n  return self._put_tm(res, _time.localtime(self._rint(ti",
+		"mep, 8, True)))\\n def gmtime_r(self, timep, res):\\n  return self._put_tm(res, _time.gmtime(self.",
+		"_rint(timep, 8, True)))\\n def mktime(self, tmp):\\n  sec, mn, hr, mday, mon, year, _w, _y, isdst,",
+		" _g, _z = self._get_tm(tmp)\\n  try:\\n   t = int(_time.mktime((year + 1900, mon + 1, mday, hr, mn",
+		", sec, 0, 0, isdst if isdst >= 0 else -1)))\\n  except (OverflowError, ValueError):\\n   return -1",
+		"\\n  self._put_tm(tmp, _time.localtime(t))\\n  return t\\n def _struct_time(self, tmp):\\n  sec, mn,",
+		" hr, mday, mon, year, wday, yday, isdst, _g, _z = self._get_tm(tmp)\\n  return _time.struct_time(",
+		"(year + 1900, mon + 1, mday, hr, mn, sec, (wday - 1) % 7, yday + 1, isdst))\\n def asctime(self, ",
+		"tmp):\\n  sec, mn, hr, mday, mon, year, wday, _y, _d, _g, _z = self._get_tm(tmp)\\n  days = 'SunMo",
+		"nTueWedThuFriSat'\\n  months = 'JanFebMarAprMayJunJulAugSepOctNovDec'\\n  s = '%.3s %.3s%3d %.2d:%",
+		".2d:%.2d %d\\\\n' % (days[3 * (wday % 7):], months[3 * (mon % 12):], mday, hr, mn, sec, year + 190",
+		"0)\\n  if not self._asc_buf:\\n   self._asc_buf = self._alloc_static(64)\\n  self._wb(self._asc_buf",
+		", s.encode('latin1') + b'\\\\x00')\\n  return self._asc_buf\\n def ctime(self, timep):\\n  return sel",
+		"f.asctime(self.localtime(timep))\\n def strftime(self, s, maxsize, fmt, tmp):\\n  try:\\n   out = _",
+		"time.strftime(self._rc(fmt).decode('latin1'), self._struct_time(tmp)).encode('latin1', 'replace'",
+		")\\n  except ValueError:\\n   return 0\\n  if len(out) + 1 > int(maxsize):\\n   return 0\\n  self._wb",
+		"(s, out + b'\\\\x00')\\n  return len(out)\\n def gettimeofday(self, tv, tz=0):\\n  t = _time.time()\\n",
+		"  if tv:\\n   sec = int(t)\\n   self._wb(tv, struct.pack('<qq', sec, int((t - sec) * 1000000)))\\n ",
+		" return 0\\n def clock_gettime(self, clk, tp):\\n  t = _time.monotonic() if int(clk) == 1 else _ti",
+		"me.time()\\n  sec = int(t)\\n  self._wb(tp, struct.pack('<qq', sec, int((t - sec) * 1000000000.0))",
+		")\\n  return 0\\n def write(self, fd, buf, n):\\n  n = int(n)\\n  if n <= 0:\\n   return 0\\n  return ",
+		"self.stdio.raw_write(int(fd), self._rb(buf, n))\\n def read(self, fd, buf, n):\\n  n = int(n)\\n  i",
+		"f n <= 0:\\n   return 0\\n  try:\\n   data = self.stdio.raw_read(int(fd), n)\\n  except OSError as e",
+		":\\n   return self._err(e)\\n  if data:\\n   self._wb(buf, data)\\n  return len(data)\\n def usleep(s",
+		"elf, us):\\n  _time.sleep(max(int(us), 0) / 1000000.0)\\n  return 0\\n def sleep(self, s):\\n  _time",
+		".sleep(max(int(s), 0))\\n  return 0\\n def nanosleep(self, req, rem=0):\\n  sec, nsec = struct.unpa",
+		"ck('<qq', self._rb(req, 16))\\n  _time.sleep(max(sec + nsec / 1000000000.0, 0))\\n  if rem:\\n   se",
+		"lf._wb(rem, b'\\\\x00' * 16)\\n  return 0\\n def getpid(self):\\n  return os.getpid()\\n def getppid(s",
+		"elf):\\n  return os.getppid()\\n def getuid(self):\\n  return os.getuid() if hasattr(os, 'getuid') ",
+		"else 0\\n def geteuid(self):\\n  return os.geteuid() if hasattr(os, 'geteuid') else 0\\n def getgid",
+		"(self):\\n  return os.getgid() if hasattr(os, 'getgid') else 0\\n def isatty(self, fd):\\n  try:\\n ",
+		"  return 1 if os.isatty(int(fd)) else 0\\n  except OSError:\\n   return 0\\n def open(self, path, f",
+		"lags, mode=438):\\n  try:\\n   return self.stdio.raw_open(self._rc(path).decode('latin1'), int(fla",
+		"gs), int(mode))\\n  except OSError as e:\\n   return self._err(e)\\n def creat(self, path, mode):\\n",
+		"  return self.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)\\n def close(self, fd):\\n  ",
+		"try:\\n   return self.stdio.raw_close(int(fd))\\n  except OSError as e:\\n   return self._err(e)\\n ",
+		"def lseek(self, fd, off, whence):\\n  try:\\n   return os.lseek(int(fd), int(off), int(whence))\\n ",
+		" except OSError as e:\\n   return self._err(e)\\n def unlink(self, path):\\n  try:\\n   os.unlink(se",
+		"lf._rc(path).decode('latin1'))\\n   return 0\\n  except OSError as e:\\n   return self._err(e)\\n de",
+		"f access(self, path, mode):\\n  return 0 if os.access(self._rc(path).decode('latin1'), int(mode))",
+		" else -1\\n def _exit(self, code):\\n  self._exit_noflush(int(code) & 255)\\n def system(self, cmd)",
+		":\\n  if not cmd:\\n   return 1\\n  return os.system(self._rc(cmd).decode('latin1'))\\n def getcwd(s",
+		"elf, buf, size):\\n  cwd = os.getcwd().encode('latin1', 'replace') + b'\\\\x00'\\n  if not buf:\\n   ",
+		"buf = self._malloc(max(len(cwd), int(size)))\\n  elif len(cwd) > int(size):\\n   self._set_errno(3",
+		"4)\\n   return 0\\n  self._wb(buf, cwd)\\n  return buf\\n def realpath(self, path, resolved):\\n  try",
+		":\\n   p = os.path.realpath(self._rc(path).decode('latin1'), strict=True)\\n  except (OSError, Typ",
+		"eError):\\n   try:\\n    p = os.path.realpath(self._rc(path).decode('latin1'))\\n    if not os.path",
+		".exists(p):\\n     self._set_errno(2)\\n     return 0\\n   except OSError as e:\\n    return 0 if se",
+		"lf._err(e) else 0\\n  b = p.encode('latin1', 'replace') + b'\\\\x00'\\n  if not resolved:\\n   resolv",
+		"ed = self._malloc(max(len(b), 4096))\\n  self._wb(resolved, b)\\n  return resolved\\n def remove(se",
+		"lf, path):\\n  p = self._rc(path).decode('latin1')\\n  try:\\n   if os.path.isdir(p):\\n    os.rmdir",
+		"(p)\\n   else:\\n    os.unlink(p)\\n   return 0\\n  except OSError as e:\\n   return self._err(e)\\n d",
+		"ef fdopen(self, fd, mode):\\n  return self.stdio.fdopen(fd, self._rc(mode).decode('latin1'))\\n de",
+		"f _tok_step(self, p, delim):\\n  if not p:\\n   return (0, 0)\\n  s = self._rc(p)\\n  d = set(self._",
+		"rc(delim))\\n  i = 0\\n  while i < len(s) and s[i] in d:\\n   i += 1\\n  if i == len(s):\\n   return ",
+		"(0, 0)\\n  j = i\\n  while j < len(s) and s[j] not in d:\\n   j += 1\\n  if j < len(s):\\n   self._wb",
+		"(p + j, b'\\\\x00')\\n   nxt = p + j + 1\\n  else:\\n   nxt = 0\\n  return (p + i, nxt)\\n def strtok(s",
+		"elf, s, delim):\\n  tok, self._tok = self._tok_step(s if s else self._tok, delim)\\n  return tok\\n",
+		" def strtok_r(self, s, delim, saveptr):\\n  start = s if s else self._rint(saveptr, 8, False)\\n  ",
+		"tok, nxt = self._tok_step(start, delim)\\n  self._wint(saveptr, nxt, 8, False)\\n  return tok\\n de",
+		"f strcasecmp(self, a, b):\\n  x, y = (self._rc(a).lower(), self._rc(b).lower())\\n  return (x > y)",
+		" - (x < y)\\n def strncasecmp(self, a, b, n):\\n  n = int(n)\\n  x, y = (self._rc(a)[:n].lower(), s",
+		"elf._rc(b)[:n].lower())\\n  return (x > y) - (x < y)\\n def strndup(self, s, n):\\n  data = self._r",
+		"c(s)[:int(n)]\\n  p = self._malloc(len(data) + 1)\\n  if p:\\n   self._wb(p, data + b'\\\\x00')\\n  re",
+		"turn p\\n\"\n",
+		0
+	};
+	int i;
+	for (i = 0; src[i]; i++)
+		fputs(src[i], stdout);
+}
+/* libpy/libm.py (10020 B) sha256:fdb376883ba28459 */
+static void emit_libpy_libm(void)
+{
+	static const char *src[] = {
+		"_LIBPY_LIBM_SRC = \"from __future__ import annotations\\nimport math\\nEDOM = 33\\nERANGE = 34\\n_INF",
+		" = math.inf\\n_NAN = math.nan\\n_copysign = math.copysign\\n_isinf = math.isinf\\n_isnan = math.isna",
+		"n\\ndef _is_odd_int(y: float) -> bool:\\n if y != y or _isinf(y) or y != math.trunc(y):\\n  return ",
+		"False\\n if abs(y) >= 9007199254740992.0:\\n  return False\\n return int(abs(y)) & 1 == 1\\ndef _set",
+		"_err(on_errno, code: int) -> None:\\n if on_errno is not None:\\n  on_errno(code)\\ndef sin(x: floa",
+		"t, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  return xf\\n if _isinf(xf):\\n  _set",
+		"_err(on_errno, EDOM)\\n  return _NAN\\n return math.sin(xf)\\ndef cos(x: float, on_errno=None) -> f",
+		"loat:\\n xf = float(x)\\n if xf != xf:\\n  return xf\\n if _isinf(xf):\\n  _set_err(on_errno, EDOM)\\n",
+		"  return _NAN\\n return math.cos(xf)\\ndef tan(x: float, on_errno=None) -> float:\\n xf = float(x)\\",
+		"n if xf != xf:\\n  return xf\\n if _isinf(xf):\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return",
+		" math.tan(xf)\\ndef asin(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  ret",
+		"urn xf\\n if xf < -1.0 or xf > 1.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return math.asin",
+		"(xf)\\ndef acos(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  return xf\\n ",
+		"if xf < -1.0 or xf > 1.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return math.acos(xf)\\ndef",
+		" atan(x: float, on_errno=None) -> float:\\n return math.atan(float(x))\\ndef atan2(y: float, x: fl",
+		"oat, on_errno=None) -> float:\\n return math.atan2(float(y), float(x))\\ndef sinh(x: float, on_err",
+		"no=None) -> float:\\n xf = float(x)\\n if xf != xf or _isinf(xf) or xf == 0.0:\\n  return xf\\n try:",
+		"\\n  return math.sinh(xf)\\n except OverflowError:\\n  _set_err(on_errno, ERANGE)\\n  return _copysi",
+		"gn(_INF, xf)\\ndef cosh(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  retu",
+		"rn xf\\n if _isinf(xf):\\n  return _INF\\n try:\\n  return math.cosh(xf)\\n except OverflowError:\\n  ",
+		"_set_err(on_errno, ERANGE)\\n  return _INF\\ndef tanh(x: float, on_errno=None) -> float:\\n return ",
+		"math.tanh(float(x))\\ndef exp(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n",
+		"  return xf\\n try:\\n  return math.exp(xf)\\n except OverflowError:\\n  _set_err(on_errno, ERANGE)\\",
+		"n  return _INF\\ndef exp2(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  re",
+		"turn xf\\n fn = getattr(math, 'exp2', None)\\n try:\\n  return fn(xf) if fn is not None else math.p",
+		"ow(2.0, xf)\\n except OverflowError:\\n  _set_err(on_errno, ERANGE)\\n  return _INF\\ndef expm1(x: f",
+		"loat, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf or xf == 0.0:\\n  return xf\\n try:\\n",
+		"  return math.expm1(xf)\\n except OverflowError:\\n  _set_err(on_errno, ERANGE)\\n  return _INF\\nde",
+		"f log(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  return xf\\n if xf == ",
+		"0.0:\\n  _set_err(on_errno, ERANGE)\\n  return -_INF\\n if xf < 0.0:\\n  _set_err(on_errno, EDOM)\\n ",
+		" return _NAN\\n return math.log(xf)\\ndef log10(x: float, on_errno=None) -> float:\\n xf = float(x)",
+		"\\n if xf != xf:\\n  return xf\\n if xf == 0.0:\\n  _set_err(on_errno, ERANGE)\\n  return -_INF\\n if ",
+		"xf < 0.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return math.log10(xf)\\ndef log2(x: float,",
+		" on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf:\\n  return xf\\n if xf == 0.0:\\n  _set_er",
+		"r(on_errno, ERANGE)\\n  return -_INF\\n if xf < 0.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n ",
+		"return math.log2(xf)\\ndef log1p(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf",
+		" or xf == 0.0:\\n  return xf\\n if xf == -1.0:\\n  _set_err(on_errno, ERANGE)\\n  return -_INF\\n if ",
+		"xf < -1.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return math.log1p(xf)\\ndef pow(x: float,",
+		" y: float, on_errno=None) -> float:\\n af = float(x)\\n bf = float(y)\\n if bf == 0.0 or af == 1.0:",
+		"\\n  return 1.0\\n if af != af or bf != bf:\\n  return _NAN\\n if af == -1.0 and _isinf(bf):\\n  retu",
+		"rn 1.0\\n if af == 0.0 and bf < 0.0:\\n  if _isinf(bf):\\n   return _INF\\n  _set_err(on_errno, ERAN",
+		"GE)\\n  if _copysign(1.0, af) < 0.0 and _is_odd_int(bf):\\n   return -_INF\\n  return _INF\\n try:\\n",
+		"  return math.pow(af, bf)\\n except OverflowError:\\n  _set_err(on_errno, ERANGE)\\n  if af < 0.0 a",
+		"nd _is_odd_int(bf):\\n   return -_INF\\n  return _INF\\n except ValueError:\\n  _set_err(on_errno, E",
+		"DOM)\\n  return _NAN\\ndef sqrt(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf o",
+		"r xf == 0.0:\\n  return xf\\n if xf < 0.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return mat",
+		"h.sqrt(xf)\\ndef cbrt(x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf or _isinf(",
+		"xf) or xf == 0.0:\\n  return xf\\n fn = getattr(math, 'cbrt', None)\\n if fn is not None:\\n  return",
+		" fn(xf)\\n return _copysign(abs(xf) ** (1.0 / 3.0), xf)\\ndef hypot(x: float, y: float, on_errno=N",
+		"one) -> float:\\n af = float(x)\\n bf = float(y)\\n if _isinf(af) or _isinf(bf):\\n  return _INF\\n i",
+		"f af != af or bf != bf:\\n  return _NAN\\n try:\\n  r = math.hypot(af, bf)\\n except OverflowError:\\",
+		"n  _set_err(on_errno, ERANGE)\\n  return _INF\\n if _isinf(r):\\n  _set_err(on_errno, ERANGE)\\n ret",
+		"urn r\\ndef fabs(x: float, on_errno=None) -> float:\\n return math.fabs(float(x))\\ndef copysign(x:",
+		" float, y: float, on_errno=None) -> float:\\n return _copysign(float(x), float(y))\\ndef floor(x: ",
+		"float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf or _isinf(xf) or xf == 0.0:\\n  ret",
+		"urn xf\\n return float(math.floor(xf))\\ndef ceil(x: float, on_errno=None) -> float:\\n xf = float(",
+		"x)\\n if xf != xf or _isinf(xf) or xf == 0.0:\\n  return xf\\n r = float(math.ceil(xf))\\n if r == 0",
+		".0 and xf < 0.0:\\n  return -0.0\\n return r\\ndef trunc(x: float, on_errno=None) -> float:\\n xf = ",
+		"float(x)\\n if xf != xf or _isinf(xf) or xf == 0.0 or (abs(xf) >= 4503599627370496.0):\\n  return ",
+		"xf\\n r = float(math.trunc(xf))\\n if r == 0.0 and xf < 0.0:\\n  return -0.0\\n return r\\ndef round(",
+		"x: float, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf or _isinf(xf) or xf == 0.0 or (",
+		"abs(xf) >= 4503599627370496.0):\\n  return xf\\n if xf >= 0.0:\\n  return float(math.floor(xf + 0.5",
+		"))\\n r = float(math.ceil(xf - 0.5))\\n return -0.0 if r == 0.0 else r\\ndef fmod(x: float, y: floa",
+		"t, on_errno=None) -> float:\\n af = float(x)\\n bf = float(y)\\n if af != af or bf != bf:\\n  return",
+		" _NAN\\n if _isinf(af) or bf == 0.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n if af == 0.0:\\n",
+		"  return af\\n return math.fmod(af, bf)\\ndef remainder(x: float, y: float, on_errno=None) -> floa",
+		"t:\\n af = float(x)\\n bf = float(y)\\n if af != af or bf != bf:\\n  return _NAN\\n if _isinf(af) or ",
+		"bf == 0.0:\\n  _set_err(on_errno, EDOM)\\n  return _NAN\\n return math.remainder(af, bf)\\ndef ldexp",
+		"(x: float, exp_i: int, on_errno=None) -> float:\\n xf = float(x)\\n if xf != xf or _isinf(xf) or x",
+		"f == 0.0:\\n  return xf\\n try:\\n  return math.ldexp(xf, int(exp_i))\\n except OverflowError:\\n  _s",
+		"et_err(on_errno, ERANGE)\\n  return _copysign(_INF, xf)\\ndef frexp_pair(x: float) -> tuple[float,",
+		" int]:\\n xf = float(x)\\n if xf != xf or _isinf(xf) or xf == 0.0:\\n  return (xf, 0)\\n m, e = math",
+		".frexp(xf)\\n return (m, int(e))\\ndef modf_pair(x: float) -> tuple[float, float]:\\n xf = float(x)",
+		"\\n if xf != xf:\\n  return (xf, xf)\\n if _isinf(xf):\\n  return (_copysign(0.0, xf), xf)\\n return ",
+		"math.modf(xf)\\ndef fmin(x: float, y: float, on_errno=None) -> float:\\n a = float(x)\\n b = float(",
+		"y)\\n if a != a:\\n  return b\\n if b != b:\\n  return a\\n if a == 0.0 and b == 0.0:\\n  return a if ",
+		"_copysign(1.0, a) < 0.0 else b\\n return a if a < b else b\\ndef fmax(x: float, y: float, on_errno",
+		"=None) -> float:\\n a = float(x)\\n b = float(y)\\n if a != a:\\n  return b\\n if b != b:\\n  return a",
+		"\\n if a == 0.0 and b == 0.0:\\n  return a if _copysign(1.0, a) > 0.0 else b\\n return a if a > b e",
+		"lse b\\ndef isnan(x: float) -> int:\\n return 1 if _isnan(float(x)) else 0\\ndef isinf(x: float) ->",
+		" int:\\n return 1 if _isinf(float(x)) else 0\\ndef isfinite(x: float) -> int:\\n return 1 if math.i",
+		"sfinite(float(x)) else 0\\ndef signbit(x: float) -> int:\\n return 1 if _copysign(1.0, float(x)) <",
+		" 0.0 else 0\\nclass Libm:\\n __slots__ = ('_write_f64', '_write_i32', '_on_errno')\\n def __init__(",
+		"self, write_f64=None, write_i32=None, on_errno=None):\\n  self._write_f64 = write_f64\\n  self._wr",
+		"ite_i32 = write_i32\\n  self._on_errno = on_errno\\n def sin(self, x):\\n  return sin(x, self._on_e",
+		"rrno)\\n def cos(self, x):\\n  return cos(x, self._on_errno)\\n def tan(self, x):\\n  return tan(x, ",
+		"self._on_errno)\\n def asin(self, x):\\n  return asin(x, self._on_errno)\\n def acos(self, x):\\n  r",
+		"eturn acos(x, self._on_errno)\\n def atan(self, x):\\n  return atan(x, self._on_errno)\\n def atan2",
+		"(self, y, x):\\n  return atan2(y, x, self._on_errno)\\n def sinh(self, x):\\n  return sinh(x, self.",
+		"_on_errno)\\n def cosh(self, x):\\n  return cosh(x, self._on_errno)\\n def tanh(self, x):\\n  return",
+		" tanh(x, self._on_errno)\\n def exp(self, x):\\n  return exp(x, self._on_errno)\\n def exp2(self, x",
+		"):\\n  return exp2(x, self._on_errno)\\n def expm1(self, x):\\n  return expm1(x, self._on_errno)\\n ",
+		"def log(self, x):\\n  return log(x, self._on_errno)\\n def log10(self, x):\\n  return log10(x, self",
+		"._on_errno)\\n def log2(self, x):\\n  return log2(x, self._on_errno)\\n def log1p(self, x):\\n  retu",
+		"rn log1p(x, self._on_errno)\\n def pow(self, x, y):\\n  return pow(x, y, self._on_errno)\\n def sqr",
+		"t(self, x):\\n  return sqrt(x, self._on_errno)\\n def cbrt(self, x):\\n  return cbrt(x, self._on_er",
+		"rno)\\n def hypot(self, x, y):\\n  return hypot(x, y, self._on_errno)\\n def fabs(self, x):\\n  retu",
+		"rn fabs(x, self._on_errno)\\n def copysign(self, x, y):\\n  return copysign(x, y, self._on_errno)\\",
+		"n def floor(self, x):\\n  return floor(x, self._on_errno)\\n def ceil(self, x):\\n  return ceil(x, ",
+		"self._on_errno)\\n def trunc(self, x):\\n  return trunc(x, self._on_errno)\\n def round(self, x):\\n",
+		"  return round(x, self._on_errno)\\n def fmod(self, x, y):\\n  return fmod(x, y, self._on_errno)\\n",
+		" def remainder(self, x, y):\\n  return remainder(x, y, self._on_errno)\\n def ldexp(self, x, e):\\n",
+		"  return ldexp(x, e, self._on_errno)\\n def fmin(self, x, y):\\n  return fmin(x, y, self._on_errno",
+		")\\n def fmax(self, x, y):\\n  return fmax(x, y, self._on_errno)\\n def isnan(self, x):\\n  return i",
+		"snan(x)\\n def isinf(self, x):\\n  return isinf(x)\\n def isfinite(self, x):\\n  return isfinite(x)\\",
+		"n def signbit(self, x):\\n  return signbit(x)\\n def modf(self, x, ip: int) -> float:\\n  frac, int",
+		"eg = modf_pair(x)\\n  if ip and self._write_f64 is not None:\\n   self._write_f64(ip, integ)\\n  re",
+		"turn frac\\n def frexp(self, x, exp_p: int) -> float:\\n  mant, e = frexp_pair(x)\\n  if exp_p and ",
+		"self._write_i32 is not None:\\n   self._write_i32(exp_p, e)\\n  return mant\\n\"\n",
+		0
+	};
+	int i;
+	for (i = 0; src[i]; i++)
+		fputs(src[i], stdout);
+}
+/* libpy/alloc.py (4597 B) sha256:400690ce3827e700 */
+static void emit_libpy_alloc(void)
+{
+	static const char *src[] = {
+		"_LIBPY_ALLOC_SRC = \"from __future__ import annotations\\nimport struct\\n_S_U64 = struct.Struct('<",
+		"Q')\\n_PACK_U64 = _S_U64.pack_into\\n_UNPACK_U64 = _S_U64.unpack_from\\ndef _fbin(sz: int) -> int:\\",
+		"n if sz < 256:\\n  return (sz >> 4) - 2\\n fl = sz.bit_length() - 1\\n return 14 + (fl - 8 << 3) + ",
+		"(sz >> fl - 3 & 7)\\nclass TLSFHeap:\\n __slots__ = ('_get_buf', '_reserve', '_brk', '_bm', '_fb',",
+		" '_fs', '_fe', '_live')\\n def __init__(self, get_buf, reserve, brk: int=16, track_live: bool=Fal",
+		"se):\\n  self._get_buf = get_buf\\n  self._reserve = reserve\\n  self._brk = brk + 15 & ~15\\n  if s",
+		"elf._brk < 16:\\n   self._brk = 16\\n  self._bm = 0\\n  self._fb: dict[int, dict[int, int]] = {}\\n ",
+		" self._fs: dict[int, int] = {}\\n  self._fe: dict[int, int] = {}\\n  self._live: dict[int, int] | ",
+		"None = {} if track_live else None\\n @property\\n def brk(self) -> int:\\n  return self._brk\\n def ",
+		"set_brk(self, brk: int) -> None:\\n  a = brk + 15 & ~15\\n  if a > self._brk:\\n   self._brk = a\\n ",
+		"def _fadd(self, blk: int, tot: int) -> None:\\n  self._fs[blk] = tot\\n  self._fe[blk + tot] = blk",
+		"\\n  i = _fbin(tot)\\n  b = self._fb.get(i)\\n  if b is None:\\n   self._fb[i] = {blk: 1}\\n  else:\\n",
+		"   b[blk] = 1\\n  self._bm |= 1 << i\\n def _fdel(self, blk: int, tot: int) -> None:\\n  del self._",
+		"fs[blk]\\n  del self._fe[blk + tot]\\n  i = _fbin(tot)\\n  b = self._fb[i]\\n  del b[blk]\\n  if not ",
+		"b:\\n   self._bm &= ~(1 << i)\\n def malloc(self, n: int) -> int:\\n  n = int(n)\\n  if n < 0:\\n   r",
+		"eturn 0\\n  tot = (n + 15 & ~15) + 16 if n > 0 else 32\\n  if tot < 256:\\n   si = (tot >> 4) - 2\\n",
+		"  else:\\n   fl = tot.bit_length() - 1\\n   si = _fbin(tot + (1 << fl - 3) - 1)\\n  m = self._bm >>",
+		" si\\n  if m:\\n   bi = si + (m & -m).bit_length() - 1\\n   b = self._fb[bi]\\n   blk = b.popitem()[",
+		"0]\\n   if not b:\\n    self._bm &= ~(1 << bi)\\n   ftot = self._fs.pop(blk)\\n   del self._fe[blk +",
+		" ftot]\\n   rem = ftot - tot\\n   if rem >= 32:\\n    self._fadd(blk + tot, rem)\\n    ftot = tot\\n ",
+		"  buf = self._get_buf()\\n   _PACK_U64(buf, blk, ftot)\\n   p = blk + 16\\n   if self._live is not ",
+		"None:\\n    self._live[p] = n\\n   return p\\n  need = self._brk + tot\\n  if not self._reserve(need",
+		"):\\n   return 0\\n  blk = self._brk\\n  buf = self._get_buf()\\n  _PACK_U64(buf, blk, tot)\\n  self.",
+		"_brk = need\\n  p = blk + 16\\n  if self._live is not None:\\n   self._live[p] = n\\n  return p\\n de",
+		"f calloc(self, nmemb: int, sz: int) -> int:\\n  tot = int(nmemb) * int(sz)\\n  if tot < 0:\\n   ret",
+		"urn 0\\n  p = self.malloc(tot)\\n  if p and tot > 0:\\n   buf = self._get_buf()\\n   buf[p:p + tot] ",
+		"= bytes(tot)\\n  return p\\n def free(self, p: int) -> None:\\n  if not p:\\n   return\\n  if self._l",
+		"ive is not None:\\n   if p not in self._live:\\n    return\\n   del self._live[p]\\n  blk = p - 16\\n",
+		"  buf = self._get_buf()\\n  if blk < 0 or blk + 8 > len(buf):\\n   return\\n  tot = _UNPACK_U64(buf",
+		", blk)[0]\\n  if tot < 32 or tot & 15:\\n   return\\n  pb = self._fe.get(blk)\\n  if pb is not None:",
+		"\\n   pt = self._fs[pb]\\n   self._fdel(pb, pt)\\n   blk = pb\\n   tot += pt\\n  nb = blk + tot\\n  nt",
+		" = self._fs.get(nb)\\n  if nt is not None:\\n   self._fdel(nb, nt)\\n   tot += nt\\n  if blk + tot =",
+		"= self._brk:\\n   self._brk = blk\\n  else:\\n   self._fadd(blk, tot)\\n def usable_size(self, p: in",
+		"t) -> int:\\n  if not p:\\n   return 0\\n  blk = p - 16\\n  buf = self._get_buf()\\n  if blk < 0 or b",
+		"lk + 8 > len(buf):\\n   return 0\\n  tot = _UNPACK_U64(buf, blk)[0]\\n  return tot - 16 if tot >= 1",
+		"6 else 0\\n def realloc(self, p: int, n: int) -> int:\\n  n = int(n)\\n  if not p:\\n   return self.",
+		"malloc(n)\\n  if n <= 0:\\n   self.free(p)\\n   return 0\\n  blk = p - 16\\n  buf = self._get_buf()\\n",
+		"  tot = _UNPACK_U64(buf, blk)[0]\\n  need_tot = (n + 15 & ~15) + 16\\n  if need_tot <= tot:\\n   re",
+		"m = tot - need_tot\\n   if rem >= 32:\\n    _PACK_U64(buf, blk, need_tot)\\n    split = blk + need_",
+		"tot\\n    nb = blk + tot\\n    nt = self._fs.get(nb)\\n    if nt is not None:\\n     self._fdel(nb, ",
+		"nt)\\n     rem += nt\\n    if split + rem == self._brk:\\n     self._brk = split\\n    else:\\n     s",
+		"elf._fadd(split, rem)\\n   if self._live is not None:\\n    self._live[p] = n\\n   return p\\n  nb =",
+		" blk + tot\\n  nt = self._fs.get(nb)\\n  if nt is not None and tot + nt >= need_tot:\\n   self._fde",
+		"l(nb, nt)\\n   ntot = tot + nt\\n   rem = ntot - need_tot\\n   if rem >= 32:\\n    self._fadd(blk + ",
+		"need_tot, rem)\\n    ntot = need_tot\\n   _PACK_U64(buf, blk, ntot)\\n   if self._live is not None:",
+		"\\n    self._live[p] = n\\n   return p\\n  if nb == self._brk:\\n   new_brk = blk + need_tot\\n   if ",
+		"self._reserve(new_brk):\\n    buf = self._get_buf()\\n    _PACK_U64(buf, blk, need_tot)\\n    self.",
+		"_brk = new_brk\\n    if self._live is not None:\\n     self._live[p] = n\\n    return p\\n  q = self",
+		".malloc(n)\\n  if not q:\\n   return 0\\n  buf = self._get_buf()\\n  copy_n = tot - 16\\n  if copy_n ",
+		"> n:\\n   copy_n = n\\n  if copy_n > 0:\\n   buf[q:q + copy_n] = buf[p:p + copy_n]\\n  self.free(p)\\",
+		"n  return q\\n\"\n",
 		0
 	};
 	int i;
@@ -2363,6 +2745,77 @@ static void emit_crt(void)
 		fputs(src[i], stdout);
 }
 /* END GENERATED CRT */
+
+
+static int use_libpy;
+static int u_stdio, u_libc, u_libm, u_alloc;
+
+static int ir_has_sym(const char *sym)
+{
+	int i;
+	char pat[64];
+	size_t n;
+	snprintf(pat, sizeof pat, "_%s", sym);
+	n = strlen(pat);
+	for (i = 0; i < nlines; i++) {
+		const char *p;
+		if (lines[i][0] != '"' && lines[i][0] != '$')
+			continue;
+		p = lines[i];
+		while ((p = strstr(p, pat)) != NULL) {
+			char before = (p > lines[i]) ? p[-1] : ' ';
+			char after = p[n];
+			int ok_b = !( (before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z') || (before >= '0' && before <= '9') || before == '_' );
+			int ok_a = !( (after >= 'a' && after <= 'z') || (after >= 'A' && after <= 'Z') || (after >= '0' && after <= '9') || after == '_' );
+			if (ok_b && ok_a)
+				return 1;
+			p += n;
+		}
+	}
+	return 0;
+}
+
+static void scan_ir_usage(void)
+{
+	static const char *stdio_syms[] = {
+		"printf", "fprintf", "sprintf", "snprintf", "puts", "fputs",
+		"putchar", "putc", "fputc", "getchar", "getc", "fgetc", "ungetc",
+		"fgets", "fread", "fwrite", "fopen", "fclose", "fflush", "feof",
+		"ferror", "clearerr", "fseek", "ftell", "rewind", "setvbuf",
+		"setbuf", "setlinebuf", "exit", NULL
+	};
+	static const char *libc_syms[] = {
+		"sscanf", "scanf", "fscanf", "gets", "time", "clock", "difftime",
+		"localtime", "gmtime", "localtime_r", "gmtime_r", "mktime",
+		"strftime", "asctime", "ctime", "gettimeofday", "clock_gettime",
+		"nanosleep", "write", "read", "usleep", "sleep", "getpid",
+		"getppid", "getuid", "geteuid", "getgid", "isatty", "open", "creat",
+		"close", "lseek", "unlink", "access", "_exit", "system",
+		"strtok", "strtok_r", "strcasecmp", "strncasecmp", "strndup", NULL
+	};
+	static const char *libm_syms[] = {
+		"sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+		"sinh", "cosh", "tanh", "exp", "exp2", "expm1",
+		"log", "log10", "log2", "log1p", "pow", "sqrt", "cbrt",
+		"hypot", "fabs", "copysign", "floor", "ceil", "trunc", "round",
+		"fmod", "remainder", "ldexp", "frexp", "modf", "fmin", "fmax",
+		"isnan", "isinf", "isfinite", "signbit", NULL
+	};
+	static const char *alloc_syms[] = {
+		"malloc", "calloc", "realloc", "free", "strdup", "strndup", NULL
+	};
+	int i;
+	u_stdio = u_libc = u_libm = u_alloc = 0;
+	for (i = 0; stdio_syms[i]; i++)
+		if (ir_has_sym(stdio_syms[i])) { u_stdio = 1; break; }
+	for (i = 0; libc_syms[i]; i++)
+		if (ir_has_sym(libc_syms[i])) { u_libc = 1; break; }
+	for (i = 0; libm_syms[i]; i++)
+		if (ir_has_sym(libm_syms[i])) { u_libm = 1; break; }
+	for (i = 0; alloc_syms[i]; i++)
+		if (ir_has_sym(alloc_syms[i])) { u_alloc = 1; break; }
+	if (u_libc) { u_stdio = 1; u_alloc = 1; }
+}
 
 static void emit_runtime(void)
 {
@@ -2375,7 +2828,13 @@ static void emit_runtime(void)
 	 * bytes(d) берётся через calloc и не держит вторую обнулённую копию,
 	 * как extend(bytearray(d)). mmap не используем: в песочницах он
 	 * эмулируется и выделяет память сразу. */
-	printf("HEAP = bytearray(1 << 20)     # общая куча: статика, кадры, malloc\n");
+	if (use_libpy) {
+		printf("import libpy as _libpy\n");
+		printf("_lrt = _libpy.get_runtime(line_buffered=True if _os.environ.get('PCC_LINE_BUFFERED') else None)\n");
+		printf("HEAP = _lrt.mem.buf\n");
+	} else {
+		printf("HEAP = bytearray(1 << 20)     # общая куча: статика, кадры, malloc\n");
+	}
 	/* представления memoryview тип x сдвиг (подход cpyast): _VI = [_VI0.._VI3]
 	 * и т.д.; пока они есть, bytearray не растёт -- при росте отпускаются и
 	 * строятся заново, рост x1.5 (иначе пересборка на каждый malloc) */
@@ -2415,21 +2874,31 @@ static void emit_runtime(void)
 	       "        HEAP.extend(bytes((n if n > m else m) - len(HEAP)))\n"
 	       "        _vbuild()\n"
 	       "_vbuild()\n");
-	printf("_asz = {}                    # размер выданного блока: free/realloc\n");
-	printf("_bins = {}                   # освобождённые блоки по размеру\n");
-	printf("def _alloc(n):\n"
-	       "    global HP\n"
-	       "    sz = (n + 7) & ~7 or 8\n"
-	       "    b = _bins.get(sz)\n"
-	       "    if b:\n"
-	       "        p = b.pop()              # блок того же размера после free\n"
-	       "    else:\n"
-	       "        p = HP\n"
-	       "        HP += sz\n"
-	       "        if HP > len(HEAP):\n"
-	       "            _reserve(HP)\n"
-	       "    _asz[p] = sz\n"
-	       "    return p\n");
+	if (use_libpy) {
+		printf("_lrt.mem.add_grow_hooks(_vrelease, _vbuild)\n");
+		printf("def _reserve(n): _lrt.mem.reserve(n)\n");
+		printf("_heap = _lrt.heap\n");
+		printf("_alloc = _malloc = _heap.malloc\n"
+		       "_calloc, _realloc, _free = _heap.calloc, _heap.realloc, _heap.free\n");
+	} else if (u_alloc) {
+		printf("import types as _types\n");
+		emit_libpy_alloc();
+		printf("_lalloc = _types.ModuleType('libpy_alloc')\n"
+		       "exec(compile(_LIBPY_ALLOC_SRC, 'libpy/alloc.py', 'exec'), _lalloc.__dict__)\n"
+		       "del _LIBPY_ALLOC_SRC\n"
+		       "def _reserve_ok(n): _reserve(n); return True\n"
+		       "_heap = _lalloc.TLSFHeap(lambda: HEAP, _reserve_ok, 16, True)\n"
+		       "_alloc = _malloc = _heap.malloc\n"
+		       "_calloc, _realloc, _free = _heap.calloc, _heap.realloc, _heap.free\n");
+	} else {
+		printf("_heap = None\n"
+		       "def _alloc(n):\n"
+		       "    global HP\n"
+		       "    sz = (n + 15) & ~15 or 16\n"
+		       "    p = HP; HP += sz\n"
+		       "    if HP > len(HEAP): _reserve(HP)\n"
+		       "    return p\n");
+	}
 	printf("def W(x, b):                 # приведение к знаковому типу шириной b\n"
 	       "    x &= (1 << b) - 1\n"
 	       "    return x - (1 << b) if x & (1 << (b - 1)) else x\n");
@@ -2528,115 +2997,90 @@ static void emit_runtime(void)
 	       "    if e < 0:\n"
 	       "        e = len(HEAP)\n"
 	       "    return HEAP[p:e].decode('latin1')\n");
-	/* stdio: общее ядро crt/stdio.py (cpyast), см. emit_crt() и tools/gen_crt.py */
-	emit_crt();
-	printf("import types as _types\n"
-	       "_crt = _types.ModuleType('crt_stdio')\n"
-	       "exec(compile(_CRT_SRC, 'crt/stdio.py', 'exec'), _crt.__dict__)\n"
-	       "del _CRT_SRC\n"
-	       "def _rcs(p):                # адаптер ядра: C-строка -> bytes\n"
-	       "    if not p:\n"
-	       "        return b''\n"
+	/* LibPy: единое ядро (stdio, libc, libm, alloc) с отбором использованного */
+	printf("def _rcs(p):\n"
+	       "    if not p: return b''\n"
 	       "    e = HEAP.find(0, p)\n"
 	       "    return bytes(HEAP[p:e if e >= 0 else len(HEAP)])\n"
 	       "def _rby(p, n): return bytes(HEAP[p:p+n])\n"
-	       "def _wby(p, d): HEAP[p:p+len(d)] = d\n"
-	       "_io = _crt.Stdio(_rcs, _rby, _wby, mlong=64, stdin_stream=_sys.stdin.buffer,\n"
-	       "                 line_buffered=True if _os.environ.get('PCC_LINE_BUFFERED') else None)\n"
-	       "_putchar, _getchar = _io.putchar, _io.getchar\n"
-	       "_putc = _fputc = _io.fputc\n"
-	       "_getc = _fgetc = _io.fgetc\n"
-	       "_ungetc, _puts, _fputs, _fgets = _io.ungetc, _io.puts, _io.fputs, _io.fgets\n"
-	       "_fread, _fwrite, _fopen, _fclose = _io.fread, _io.fwrite, _io.fopen, _io.fclose\n"
-	       "_fflush, _feof, _ferror, _clearerr = _io.fflush, _io.feof, _io.ferror, _io.clearerr\n"
-	       "_fseek, _ftell, _rewind = _io.fseek, _io.ftell, _io.rewind\n"
-	       "_setvbuf, _setbuf, _setlinebuf = _io.setvbuf, _io.setbuf, _io.setlinebuf\n"
-	       "_printf, _fprintf = _io.printf, _io.fprintf\n"
-	       "_sprintf, _snprintf = _io.sprintf, _io.snprintf\n");
-	printf("_malloc = _alloc\n");
-	printf("def _calloc(n, sz):\n"
-	       "    p = _alloc(n * sz)\n"
-	       "    HEAP[p:p+n*sz] = bytes(n * sz)\n"
-	       "    return p\n");
-	printf("def _free(p):\n"
-	       "    sz = _asz.pop(p, 0)          # не из malloc или повторный free -- мимо\n"
-	       "    if sz:\n"
-	       "        _bins.setdefault(sz, []).append(p)\n");
-	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n");
-	printf("def _stasg(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n");
-	printf("def _stv(a, k): return HEAP[a:a+k]\n");
-	printf("def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n");
-	printf("def _atoi(p):\n"
+	       "def _wby(p, d): HEAP[p:p+len(d)] = d\n");
+	if (use_libpy) {
+		printf("_io, _lc, _lm = _lrt.stdio, _lrt.libc, _lrt.libm\n");
+	} else {
+		if (u_stdio || u_libc || u_libm)
+			printf("import types as _types\n");
+		if (u_stdio) {
+			emit_libpy_stdio();
+			printf("_lstdio = _types.ModuleType('libpy_stdio')\n"
+			       "exec(compile(_LIBPY_STDIO_SRC, 'libpy/stdio.py', 'exec'), _lstdio.__dict__)\n"
+			       "del _LIBPY_STDIO_SRC\n"
+			       "_io = _lstdio.Stdio(_rcs, _rby, _wby, mlong=64, stdin_stream=_sys.stdin.buffer,\n"
+			       "                    line_buffered=True if _os.environ.get('PCC_LINE_BUFFERED') else None)\n");
+		} else {
+			printf("_io = None\n");
+		}
+		if (u_libc) {
+			emit_libpy_libc();
+			printf("_llibc = _types.ModuleType('libpy_libc')\n"
+			       "exec(compile(_LIBPY_LIBC_SRC, 'libpy/libc.py', 'exec'), _llibc.__dict__)\n"
+			       "del _LIBPY_LIBC_SRC\n"
+			       "_lc = _llibc.Libc(_io, _rcs, _rby, _wby, _alloc, _alloc, _os._exit, mlong=64)\n");
+		}
+		if (u_libm) {
+			emit_libpy_libm();
+			printf("_llibm = _types.ModuleType('libpy_libm')\n"
+			       "exec(compile(_LIBPY_LIBM_SRC, 'libpy/libm.py', 'exec'), _llibm.__dict__)\n"
+			       "del _LIBPY_LIBM_SRC\n"
+			       "_lm = _llibm.Libm(lambda p, v: _std(HEAP, p, v), lambda p, v: _st4(HEAP, p, v & 0xffffffff))\n");
+		}
+	}
+	if (use_libpy || u_stdio) {
+		printf("_putchar, _getchar = _io.putchar, _io.getchar\n"
+		       "_putc = _fputc = _io.fputc\n"
+		       "_getc = _fgetc = _io.fgetc\n"
+		       "_ungetc, _puts, _fputs, _fgets = _io.ungetc, _io.puts, _io.fputs, _io.fgets\n"
+		       "_fread, _fwrite, _fopen, _fclose = _io.fread, _io.fwrite, _io.fopen, _io.fclose\n"
+		       "_fflush, _feof, _ferror, _clearerr = _io.fflush, _io.feof, _io.ferror, _io.clearerr\n"
+		       "_fseek, _ftell, _rewind = _io.fseek, _io.ftell, _io.rewind\n"
+		       "_setvbuf, _setbuf, _setlinebuf = _io.setvbuf, _io.setbuf, _io.setlinebuf\n"
+		       "_printf, _fprintf = _io.printf, _io.fprintf\n"
+		       "_sprintf, _snprintf = _io.sprintf, _io.snprintf\n"
+		       "def _exit(n):\n"
+		       "    _io.close_files()\n"
+		       "    _sys.exit(n)\n");
+	}
+	if (use_libpy || u_libc) {
+		printf("_sscanf, _scanf, _fscanf, _gets = _lc.sscanf, _lc.scanf, _lc.fscanf, _lc.gets\n"
+		       "_time, _clock, _difftime = _lc.time, _lc.clock, _lc.difftime\n"
+		       "_localtime, _gmtime, _localtime_r, _gmtime_r = _lc.localtime, _lc.gmtime, _lc.localtime_r, _lc.gmtime_r\n"
+		       "_mktime, _strftime, _asctime, _ctime = _lc.mktime, _lc.strftime, _lc.asctime, _lc.ctime\n"
+		       "_gettimeofday, _clock_gettime, _nanosleep = _lc.gettimeofday, _lc.clock_gettime, _lc.nanosleep\n"
+		       "_write, _read, _usleep, _sleep = _lc.write, _lc.read, _lc.usleep, _lc.sleep\n"
+		       "_getpid, _getppid, _getuid, _geteuid, _getgid = _lc.getpid, _lc.getppid, _lc.getuid, _lc.geteuid, _lc.getgid\n"
+		       "_isatty, _open, _creat, _close, _lseek = _lc.isatty, _lc.open, _lc.creat, _lc.close, _lc.lseek\n"
+		       "_unlink, _access, __exit, _system = _lc.unlink, _lc.access, _lc._exit, _lc.system\n"
+		       "_strtok, _strtok_r, _strcasecmp, _strncasecmp, _strndup = _lc.strtok, _lc.strtok_r, _lc.strcasecmp, _lc.strncasecmp, _lc.strndup\n");
+	}
+	if (use_libpy || u_libm) {
+		printf("_sin, _cos, _tan, _asin, _acos, _atan, _atan2 = _lm.sin, _lm.cos, _lm.tan, _lm.asin, _lm.acos, _lm.atan, _lm.atan2\n"
+		       "_sinh, _cosh, _tanh, _exp, _exp2, _expm1 = _lm.sinh, _lm.cosh, _lm.tanh, _lm.exp, _lm.exp2, _lm.expm1\n"
+		       "_log, _log10, _log2, _log1p, _pow, _sqrt, _cbrt = _lm.log, _lm.log10, _lm.log2, _lm.log1p, _lm.pow, _lm.sqrt, _lm.cbrt\n"
+		       "_hypot, _fabs, _copysign, _floor, _ceil, _trunc, _round = _lm.hypot, _lm.fabs, _lm.copysign, _lm.floor, _lm.ceil, _lm.trunc, _lm.round\n"
+		       "_fmod, _remainder, _ldexp, _frexp, _modf = _lm.fmod, _lm.remainder, _lm.ldexp, _lm.frexp, _lm.modf\n"
+		       "_fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isnan, _lm.isinf, _lm.isfinite, _lm.signbit\n");
+	}
+	printf("def _memcpy(d, s, k): HEAP[d:d+k] = HEAP[s:s+k]\n"
+	       "def _stasg(d, s, k):\n    HEAP[d:d+k] = HEAP[s:s+k]\n    return d\n"
+	       "def _stv(a, k): return HEAP[a:a+k]\n"
+	       "def _memset(d, c, k): HEAP[d:d+k] = bytes([c & 0xff]) * k\n"
+	       "def _atoi(p):\n"
 	       "    s = _cstr(p).strip()\n"
 	       "    n = 0\n"
 	       "    i = 1 if s[:1] == '-' else 0\n"
 	       "    while i < len(s) and s[i].isdigit():\n"
 	       "        n = n * 10 + int(s[i])\n"
 	       "        i += 1\n"
-	       "    return -n if s[:1] == '-' else n\n");
-	printf("def _exit(n):\n"
-	       "    _io.close_files()\n"
-	       "    _sys.exit(n)\n");
-	/* libm: math Питона с семантикой C -- NaN/inf вместо ValueError и
-	 * OverflowError, floor/ceil возвращают double, а не int */
-	printf("import math as _m\n"
-	       "def _m1(f, ovf=None):\n"
-	       "    def g(x):\n"
-	       "        try:\n"
-	       "            return f(x)\n"
-	       "        except ValueError:\n"
-	       "            return _nan\n"
-	       "        except OverflowError:\n"
-	       "            return ovf(x) if ovf else _inf\n"
-	       "    return g\n"
-	       "_sin, _cos, _tan = _m1(_m.sin), _m1(_m.cos), _m1(_m.tan)\n"
-	       "_asin, _acos, _atan = _m1(_m.asin), _m1(_m.acos), _m1(_m.atan)\n"
-	       "_tanh, _exp, _cosh = _m1(_m.tanh), _m1(_m.exp), _m1(_m.cosh)\n"
-	       "_sinh = _m1(_m.sinh, lambda x: _copysign(_inf, x))\n"
-	       "_fabs = _m.fabs\n"
-	       "def _atan2(y, x): return _m.atan2(y, x)\n"
-	       "def _hypot(x, y): return _m.hypot(x, y)\n"
-	       "def _sqrt(x): return _nan if x < 0 or x != x else _m.sqrt(x)\n"
-	       "def _mlog(f):\n"
-	       "    def g(x):\n"
-	       "        if x == 0: return -_inf\n"
-	       "        if x < 0 or x != x: return _nan\n"
-	       "        return f(x)\n"
-	       "    return g\n"
-	       "_log, _log10, _log2 = _mlog(_m.log), _mlog(_m.log10), _mlog(_m.log2)\n"
-	       "def _floor(x): return x if x != x or x in (_inf, -_inf) else float(_m.floor(x))\n"
-	       "def _ceil(x): return x if x != x or x in (_inf, -_inf) else float(_m.ceil(x))\n"
-	       "def _fmod(x, y):\n"
-	       "    try:\n"
-	       "        return _m.fmod(x, y)\n"
-	       "    except ValueError:\n"
-	       "        return _nan\n"
-	       "def _ldexp(x, e):\n"
-	       "    try:\n"
-	       "        return _m.ldexp(x, e)\n"
-	       "    except OverflowError:\n"
-	       "        return _copysign(_inf, x)\n"
-	       "def _pow(x, y):\n"
-	       "    odd = y == int(y) and int(y) %% 2 == 1 if y == y and y not in (_inf, -_inf) else False\n"
-	       "    if x == 0 and y < 0:\n"
-	       "        return _copysign(_inf, x) if odd else _inf\n"
-	       "    try:\n"
-	       "        return _m.pow(x, y)\n"
-	       "    except ValueError:\n"
-	       "        return _nan\n"
-	       "    except OverflowError:\n"
-	       "        return -_inf if x < 0 and odd else _inf\n");
-	printf("def _realloc(p, n):\n"
-	       "    if p == 0:\n"
-	       "        return _alloc(n)\n"
-	       "    old = _asz.get(p, 0)\n"
-	       "    if 0 < n <= old:\n"
-	       "        return p                 # влезает в свой блок\n"
-	       "    q = _alloc(n)\n"
-	       "    k = old if old < n else n\n"
-	       "    HEAP[q:q+k] = HEAP[p:p+k]\n"
-	       "    _free(p)\n"
-	       "    return q\n"
+	       "    return -n if s[:1] == '-' else n\n"
 	       "def _strlen(p):\n"
 	       "    e = HEAP.find(b'\\0', p)\n"
 	       "    return (e if e >= 0 else len(HEAP)) - p\n"
@@ -2713,117 +3157,7 @@ static void emit_runtime(void)
 	       "    return -v if neg else v\n"
 	       "_strtoll = _strtol\n"
 	       "def _isalpha(c): return 97 <= (c | 32) <= 122\n"
-	       "def _isdigit(c): return 48 <= c <= 57\n"
-	       	       "def _sscanf(s, fmt, *a):\n"
-	       "    text = _cstr(s)\n"
-	       "    f = _cstr(fmt)\n"
-	       "    ti = ai = got = i = 0\n"
-	       "    while i < len(f):\n"
-	       "        c = f[i]\n"
-	       "        if c.isspace():\n"
-	       "            while ti < len(text) and text[ti].isspace():\n"
-	       "                ti += 1\n"
-	       "            i += 1\n"
-	       "            continue\n"
-	       "        if c != '%%':\n"
-	       "            if ti < len(text) and text[ti] == c:\n"
-	       "                ti += 1\n"
-	       "                i += 1\n"
-	       "                continue\n"
-	       "            break\n"
-	       "        i += 1\n"
-	       "        if i < len(f) and f[i] == '%%':\n"
-	       "            if ti < len(text) and text[ti] == '%%':\n"
-	       "                ti += 1\n"
-	       "                i += 1\n"
-	       "                continue\n"
-	       "            break\n"
-	       "        suppress = False\n"
-	       "        if i < len(f) and f[i] == '*':\n"
-	       "            suppress = True\n"
-	       "            i += 1\n"
-	       "        width = 0\n"
-	       "        while i < len(f) and f[i].isdigit():\n"
-	       "            width = width * 10 + int(f[i])\n"
-	       "            i += 1\n"
-	       "        nl = 0\n"
-	       "        while i < len(f) and f[i] in 'hzjtL':\n"
-	       "            i += 1\n"
-	       "        while i < len(f) and f[i] == 'l':\n"
-	       "            nl += 1\n"
-	       "            i += 1\n"
-	       "        spec = f[i] if i < len(f) else ''\n"
-	       "        i += 1\n"
-	       "        if spec not in 'c[':\n"
-	       "            while ti < len(text) and text[ti].isspace():\n"
-	       "                ti += 1\n"
-	       "        if spec in 'dixou':\n"
-	       "            j = ti\n"
-	       "            lim = width or len(text)\n"
-	       "            if j < len(text) and j - ti < lim and text[j] in '+-':\n"
-	       "                j += 1\n"
-	       "            while j < len(text) and j - ti < lim and (text[j].isdigit() or\n"
-	       "                                    (spec == 'x' and text[j].lower() in 'abcdef')):\n"
-	       "                j += 1\n"
-	       "            if j == ti or (j == ti + 1 and text[ti] in '+-'):\n"
-	       "                break\n"
-	       "            if not suppress:\n"
-	       "                v = int(text[ti:j], {'d': 10, 'i': 10, 'u': 10, 'o': 8, 'x': 16}[spec])\n"
-	       "                if nl >= 1:             # %%ld, %%lld -- 8 байт (LP64)\n"
-	       "                    _st8(HEAP, a[ai], v & 0xffffffffffffffff)\n"
-	       "                else:\n"
-	       "                    _st4(HEAP, a[ai], v & 0xffffffff)\n"
-	       "                ai += 1\n"
-	       "                got += 1\n"
-	       "            ti = j\n"
-	       "        elif spec == 's':\n"
-	       "            j = ti\n"
-	       "            lim = width or len(text)\n"
-	       "            while j < len(text) and not text[j].isspace() and j - ti < lim:\n"
-	       "                j += 1\n"
-	       "            if j == ti:\n"
-	       "                break\n"
-	       "            if not suppress:\n"
-	       "                b = text[ti:j].encode('latin1') + b'\\0'\n"
-	       "                d = a[ai]\n"
-	       "                HEAP[d:d+len(b)] = b\n"
-	       "                ai += 1\n"
-	       "                got += 1\n"
-	       "            ti = j\n"
-	       "        elif spec == 'c':\n"
-	       "            if ti >= len(text):\n"
-	       "                break\n"
-	       "            if not suppress:\n"
-	       "                HEAP[a[ai]] = ord(text[ti])\n"
-	       "                ai += 1\n"
-	       "                got += 1\n"
-	       "            ti += 1\n"
-	       "        elif spec == '[':\n"
-	       "            neg = i < len(f) and f[i] == '^'\n"
-	       "            if neg:\n"
-	       "                i += 1\n"
-	       "            st = i\n"
-	       "            while i < len(f) and f[i] != ']':\n"
-	       "                i += 1\n"
-	       "            chars = f[st:i]\n"
-	       "            i += 1\n"
-	       "            j = ti\n"
-	       "            lim = width or len(text)\n"
-	       "            while j < len(text) and j - ti < lim and ((text[j] in chars) != neg):\n"
-	       "                j += 1\n"
-	       "            if j == ti:\n"
-	       "                break\n"
-	       "            if not suppress:\n"
-	       "                b = text[ti:j].encode('latin1') + b'\\0'\n"
-	       "                d = a[ai]\n"
-	       "                HEAP[d:d+len(b)] = b\n"
-	       "                ai += 1\n"
-	       "                got += 1\n"
-	       "            ti = j\n"
-	       "        else:\n"
-	       "            break\n"
-	       "    return got\n"
-	       "\n");
+	       "def _isdigit(c): return 48 <= c <= 57\n");
 	printf("def _mkargv(lst):           # argv в HEAP: массив char*, NULL в конце\n"
 	       "    ptrs = []\n"
 	       "    for s in reversed(lst):\n"
@@ -2860,6 +3194,8 @@ int main(int argc, char **argv)
 			nosharedtail = 1;
 		else if (strcmp(argv[1], "-noglobals") == 0)
 			noglobals = 1;          /* вся статика в HEAP */
+		else if (strcmp(argv[1], "-use-libpy") == 0)
+			use_libpy = 1;          /* динамический импорт LibPy */
 		else
 			break;
 		argv++;
@@ -2872,8 +3208,12 @@ int main(int argc, char **argv)
 	f = fopen(argv[1], "r");
 	if (!f) { perror(argv[1]); return 1; }
 	while (fgets(buf, sizeof(buf), f)) {
-		if (nlines < MAXNODE) lines[nlines++] = strdup(buf);
-		else { fprintf(stderr, "cc2.python: IR too big\n"); return 1; }
+		if (nlines >= caplines) {
+			caplines = caplines ? caplines * 2 : 65536;
+			lines = realloc(lines, (size_t)caplines * sizeof(char *));
+			if (!lines) { fprintf(stderr, "cc2.python: out of memory\n"); return 1; }
+		}
+		lines[nlines++] = strdup(buf);
 	}
 	fclose(f);
 
@@ -2894,6 +3234,7 @@ int main(int argc, char **argv)
 	measure_statics();
 	gp_analyze();
 
+	scan_ir_usage();
 	emit_runtime();
 
 	/* собрать элементы: метки и деревья-операторы */
@@ -2905,6 +3246,8 @@ int main(int argc, char **argv)
 			nitems = 0;
 			np = 0;
 			nsa = 0;
+			has_vararg = 0;
+			va_off = 0;
 			npool = 0;      /* узлы живут только внутри функции */
 			retlbl = -1;
 			continue;
@@ -2918,6 +3261,11 @@ int main(int argc, char **argv)
 				saoff[nsa] = so;
 				sasz[nsa] = ss;
 				nsa++;
+			}
+			else if (sscanf(ln + 1, " @vararg %255s %d", sfn, &so) == 2 &&
+			    strcmp(sfn, fname) == 0) {
+				has_vararg = 1;
+				va_off = so;
 			}
 			continue;
 		}
@@ -2980,9 +3328,14 @@ int main(int argc, char **argv)
 			}
 			for (k = 0; k < np; k++)
 				pbad[k] = pty[k] == PTY_STRUCT;     /* всегда в кадре */
+			nloc = 0;
+			nlbad_addr = 0;
 			for (k = 0; k < nitems; k++)
-				if (items[k].kind == 0)
+				if (items[k].kind == 0) {
 					pscan(items[k].n);
+					lscan(items[k].n);
+				}
+			lfinalize();
 			/* в HEAP -- только параметры, к которым обращаются не чтением */
 			for (k = 0; k < np; k++)
 				if (pbad[k]) {
@@ -2990,6 +3343,8 @@ int main(int argc, char **argv)
 					if (e > psize)
 						psize = e;
 				}
+			if (has_vararg && va_off > psize)
+				psize = va_off;
 			psize = (psize + 15) & ~15;     /* fb выровнен по 16 */
 			/* временные со взятым адресом -- слоты ниже локалов */
 			nmt = 0;
@@ -3007,7 +3362,7 @@ int main(int argc, char **argv)
 					scanstcalls(items[k].n, &frame);
 			/* кадр нужен, только если к нему обращаются: под -xtemps
 			 * у функции без массивов и взятых адресов его нет */
-			hasframe = psize > 0 || nmt > 0 || nstslot > 0;
+			hasframe = psize > 0 || nmt > 0 || nstslot > 0 || has_vararg;
 			if (!hasframe)
 				for (k = 0; k < nitems && !hasframe; k++)
 					if (items[k].kind == 0 && uses_fb(items[k].n))
@@ -3016,6 +3371,8 @@ int main(int argc, char **argv)
 			printf("\ndef %s(", fname[0] ? fname : nm);
 			for (k = 0; k < np; k++)
 				printf("%sp%d", k ? ", " : "", poff[k]);
+			if (has_vararg)
+				printf("%s*_va", np ? ", " : "");
 			printf("):\n");
 			{
 				int first = 1;
@@ -3036,19 +3393,33 @@ int main(int argc, char **argv)
 				printf("    global SP\n");
 				/* кадр в сырой памяти: локалы ниже fb, параметры выше */
 				printf("    fb = SP + %d\n", frame);
-				if (psize)
+				if (has_vararg)
+					printf("    SP = fb + %d + ((len(_va) * 8 + 15) & ~15)\n", psize);
+				else if (psize)
 					printf("    SP = fb + %d\n", psize);
 				else
 					printf("    SP = fb\n");
 				printf("    if SP > len(HEAP): _reserve(SP)\n");
 			}
 			printf("    t0 = 0\n    a0 = 0\n");
+			for (k = 0; k < nloc; k++)
+				if (!lbad[k])
+					printf("    l%lld = 0\n", loff[k]);
 			for (k = 0; k < np; k++) {
 				if (!pbad[k])
 					continue;
 				printf("    ");
 				emit_param_store(poff[k], pty[k]);
 				printf("\n");
+			}
+			if (has_vararg) {
+				printf("    for _vi, _vv in enumerate(_va):\n");
+				printf("        if isinstance(_vv, float):\n");
+				printf("            _std(HEAP, fb + %d + _vi * 8, _vv)\n", va_off);
+				printf("        elif isinstance(_vv, (bytes, bytearray)):\n");
+				printf("            HEAP[fb + %d + _vi * 8 : fb + %d + _vi * 8 + len(_vv)] = _vv\n", va_off, va_off);
+				printf("        else:\n");
+				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & 0xffffffffffffffff)\n", va_off);
 			}
 			/* структурный вывод; отказ -- прежний диспетчер pc */
 			if (!nostruct && emit_structured(retlbl, hasframe, frame))
@@ -3122,6 +3493,7 @@ int main(int argc, char **argv)
 	printf("SP = %lld\n", (static_end + 63) & ~63LL);
 	printf("HP = SP + (1 << 22)\n");
 	printf("_reserve(HP)                  # статика + стек\n");
+	printf("if _heap is not None: _heap.set_brk(HP)\n");
 	emit_statics();
 	gp_init();
 	/* таблица указателей на функции -- после статики: её данные тоже
@@ -3152,7 +3524,7 @@ int main(int argc, char **argv)
 			printf("        _r = _main()\n");
 		}
 		printf("    finally:\n");
-		printf("        _io.close_files()\n");
+		printf("        if _io is not None: _io.close_files()\n");
 		printf("    if _os.environ.get('PCC_ECHO_RESULT'):\n");
 		printf("        print(_r, file=_sys.stderr)\n");
 		printf("    _sys.exit(_r & 0xffffffff)\n");
