@@ -3171,6 +3171,101 @@ static void emit_runtime(void)
 	       "        _st8(HEAP, a + i * 8, ptrs[i])\n"
 	       "    _st8(HEAP, a + len(ptrs) * 8, 0)\n"
 	       "    return len(ptrs), a\n");
+	if (use_libpy) {
+		printf("_LongJmp = _libpy.LongJmp\n"
+		       "_longjmp = __longjmp = _siglongjmp = _lc.longjmp\n"
+		       "_vprintf, _vfprintf, _vsprintf, _vsnprintf = _io.vprintf, _io.vfprintf, _io.vsprintf, _io.vsnprintf\n"
+		       "___errno_location = _lc.errno_location\n"
+		       "_strtod, _strtof, _strtold = _lc.strtod, _lc.strtof, _lc.strtold\n"
+		       "_strtol, _strtoll, _strtoul, _strtoull = _lc.strtol, _lc.strtoll, _lc.strtoul, _lc.strtoull\n"
+		       "_getenv = _lc.getenv\n"
+		       "def _qsort(base, nmemb, size, cmp_id): _lc.qsort(base, nmemb, size, _FTAB[cmp_id])\n"
+		       "_getcwd, _realpath, _remove, _fdopen = _lc.getcwd, _lc.realpath, _lc.remove, _lc.fdopen\n"
+		       "_strcpy, _strncpy, _strcat, _strrchr, _strdup = _lc.strcpy, _lc.strncpy, _lc.strcat, _lc.strrchr, _lc.strdup\n"
+		       "_memcmp, _memchr = _lc.memcmp, _lc.memchr\n"
+		       "_signal, _sigemptyset, _sigaction = _lc.signal, _lc.sigemptyset, _lc.sigaction\n"
+		       "_sem_init, _sem_wait, _sem_post, _sem_destroy = _lc.sem_init, _lc.sem_wait, _lc.sem_post, _lc.sem_destroy\n");
+	} else {
+		printf("class _LongJmp(Exception):\n"
+		       "    __slots__ = ('buf', 'val')\n"
+		       "    def __init__(self, buf, val=1):\n"
+		       "        self.buf = int(buf); self.val = int(val) or 1\n"
+		       "def _longjmp(buf, val=1): raise _LongJmp(buf, val)\n"
+		       "__longjmp = _siglongjmp = _longjmp\n");
+	}
+}
+
+
+/* setjmp/longjmp: функции с setjmp переводятся на диспетчер pc с try/except _LongJmp */
+#define MAXSJ 32
+static int is_setjmp_name(const char *s)
+{
+	return strcmp(s, "_setjmp") == 0 || strcmp(s, "__setjmp") == 0 ||
+	       strcmp(s, "___setjmp") == 0 || strcmp(s, "_sigsetjmp") == 0 ||
+	       strcmp(s, "__sigsetjmp") == 0 || strcmp(s, "___sigsetjmp") == 0;
+}
+
+static int match_setjmp_stmt(Node *n, Node **out_lhs, Node **out_buf)
+{
+	Node *call = NULL;
+	Node *lhs = NULL;
+	Node *args[16];
+	int nargs = 0;
+	if (!n)
+		return 0;
+	if (n->op == 49 && n->r) {
+		Node *r = n->r;
+		if (r->op == 50 && r->l)
+			r = r->l;
+		if (r->op == 41 && r->l && r->l->op == 4 && is_setjmp_name(r->l->name)) {
+			lhs = n->l;
+			call = r;
+		}
+	} else if (n->op == 41 && n->l && n->l->op == 4 && is_setjmp_name(n->l->name)) {
+		call = n;
+	}
+	if (!call)
+		return 0;
+	if (call->r)
+		flatten_args(call->r, args, &nargs);
+	if (nargs < 1)
+		return 0;
+	*out_lhs = lhs;
+	*out_buf = args[0];
+	return 1;
+}
+
+static void emit_sj_assign(Node *lhs, const char *val_expr, int pad_n)
+{
+	int k;
+	if (!lhs)
+		return;
+	for (k = 0; k < pad_n; k++)
+		putchar(' ');
+	if (lhs->op == 8 && memtemp(lhs) < 0) {
+		printf("t%lld = %s\n", lhs->rval, val_expr);
+		return;
+	}
+	if (lhs->op == 2 && gpromoted(lhs->name)) {
+		printf("G%s = %s\n", lhs->name, val_expr);
+		return;
+	}
+	if (lhs->op == 23) {
+		long long lo;
+		int po;
+		if (is_slotplus(lhs->l, &po) && ppromoted(po)) {
+			printf("p%d = %s\n", po, val_expr);
+			return;
+		}
+		if (slotoff(lhs, &lo) && lpromoted(lo)) {
+			printf("l%lld = %s\n", lo, val_expr);
+			return;
+		}
+	}
+	/* Fallback: memory store */
+	printf("_st4(HEAP, ");
+	emit_expr(lhs->op == 23 ? lhs->l : lhs, (lhs->op == 23 ? lhs->l : lhs)->ty);
+	printf(", (%s) & 0xffffffff)\n", val_expr);
 }
 
 static int nostruct, sstats;
@@ -3421,61 +3516,129 @@ int main(int argc, char **argv)
 				printf("        else:\n");
 				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & 0xffffffffffffffff)\n", va_off);
 			}
-			/* структурный вывод; отказ -- прежний диспетчер pc */
-			if (!nostruct && emit_structured(retlbl, hasframe, frame))
+			/* проверка вызовов setjmp в теле функции */
+			int nsj = 0, sj_lab[MAXSJ];
+			Node *sj_lhs[MAXSJ], *sj_buf[MAXSJ], *sj_node[MAXSJ];
+			{
+				int maxlab = retlbl > 0 ? retlbl : 1000;
+				for (k = 0; k < nitems; k++)
+					if (items[k].kind == 1 && items[k].label > maxlab)
+						maxlab = items[k].label;
+				for (k = 0; k < nitems; k++) {
+					Node *lhs = NULL, *sbuf = NULL;
+					if (items[k].kind == 0 &&
+					    match_setjmp_stmt(items[k].n, &lhs, &sbuf) &&
+					    nsj < MAXSJ && nitems + 1 < MAXNODE) {
+						int slab = ++maxlab;
+						sj_lab[nsj] = slab;
+						sj_lhs[nsj] = lhs;
+						sj_buf[nsj] = sbuf;
+						sj_node[nsj] = items[k].n;
+						nsj++;
+						memmove(&items[k + 2], &items[k + 1],
+						    (nitems - k - 1) * sizeof items[0]);
+						items[k + 1].kind = 1;
+						items[k + 1].label = slab;
+						items[k + 1].n = NULL;
+						nitems++;
+						k++; /* пропустить вставленную метку */
+					}
+				}
+			}
+			/* структурный вывод; отказ или setjmp -- диспетчер pc */
+			if (!nostruct && nsj == 0 && emit_structured(retlbl, hasframe, frame))
 				start = nitems + 1;
 			else {
-				ind = 12;
+				ind = nsj ? 16 : 12;
+				if (nsj)
+					printf("    _sj = {}\n");
 				printf("    pc = %d\n", nitems > 0 && items[0].kind == 1 ?
 				       items[0].label : 0);
 				printf("    while True:\n");
+				if (nsj)
+					printf("        try:\n");
 				start = 0;
 			}
-			for (; start < nitems; ) {
-				int lab, j, next;
-				Node *lastgoto = NULL;
-				if (items[start].kind != 1) { start++; continue; }
-				lab = items[start].label;
-				next = -1;
-				for (j = start + 1; j < nitems; j++)
-					if (items[j].kind == 1) { next = items[j].label; break; }
-				printf("        if pc == %d:\n", lab);
-				if (lab == retlbl) {
-					/* хвост возврата: r0 = <значение>, затем выход */
-					for (j = start + 1;
-					     j < nitems && items[j].kind == 0; j++)
-						emit_stmt(items[j].n);
-					if (hasframe)
-						printf("            SP = fb - %d\n", frame);
-					printf("            return a0\n");
-				} else {
-					for (j = start + 1;
-					     j < nitems && items[j].kind == 0; j++) {
-						Node *n = items[j].n;
-						if (n && n->op == 54) {
-							lastgoto = n;
-							break;
-						}
-						emit_stmt(n);
-					}
-					if (lastgoto)
-						emit_stmt(lastgoto);   /* pc = ..; continue */
-					else if (j < nitems && items[j].kind == 1) {
-						/* провал в следующий сегмент: он идёт сразу
-						 * за этим, его проверка pc сработает без
-						 * нового витка цикла */
-						printf("            pc = %d\n", items[j].label);
+			{
+				const char *p4 = nsj ? "    " : "";
+				for (; start < nitems; ) {
+					int lab, j, next;
+					Node *lastgoto = NULL;
+					if (items[start].kind != 1) { start++; continue; }
+					lab = items[start].label;
+					next = -1;
+					for (j = start + 1; j < nitems; j++)
+						if (items[j].kind == 1) { next = items[j].label; break; }
+					printf("%s        if pc == %d:\n", p4, lab);
+					if (lab == retlbl) {
+						/* хвост возврата: r0 = <значение>, затем выход */
+						for (j = start + 1;
+						     j < nitems && items[j].kind == 0; j++)
+							emit_stmt(items[j].n);
+						if (hasframe)
+							printf("%s            SP = fb - %d\n", p4, frame);
+						printf("%s            return a0\n", p4);
 					} else {
-						if (next < 0)
-							next = retlbl;
-						printf("            pc = %d\n", next);
-						printf("            continue\n");
+						int hit_sj = -1;
+						for (j = start + 1;
+						     j < nitems && items[j].kind == 0; j++) {
+							Node *n = items[j].n;
+							if (n && n->op == 54) {
+								lastgoto = n;
+								break;
+							}
+							if (nsj) {
+								int si;
+								for (si = 0; si < nsj; si++)
+									if (sj_node[si] == n) { hit_sj = si; break; }
+								if (hit_sj >= 0) {
+									printf("%s            _sjb = ", p4);
+									emit_expr(sj_buf[hit_sj], sj_buf[hit_sj]->ty);
+									printf("\n%s            _sj[_sjb] = (%d, %s, %d)\n",
+									    p4, sj_lab[hit_sj], hasframe ? "SP" : "0", hit_sj);
+									emit_sj_assign(sj_lhs[hit_sj], "0", ind);
+									printf("%s            pc = %d\n%s            continue\n",
+									    p4, sj_lab[hit_sj], p4);
+									j++;
+									break;
+								}
+							}
+							emit_stmt(n);
+						}
+						if (hit_sj >= 0) {
+							/* уже выдали pc = sj_lab; continue */
+						} else if (lastgoto)
+							emit_stmt(lastgoto);   /* pc = ..; continue */
+						else if (j < nitems && items[j].kind == 1) {
+							printf("%s            pc = %d\n", p4, items[j].label);
+						} else {
+							if (next < 0)
+								next = retlbl;
+							printf("%s            pc = %d\n", p4, next);
+							printf("%s            continue\n", p4);
+						}
+					}
+					{
+						int oldstart = start;
+						start = j;
+						if (j == oldstart) break; /* нет прогресса */
 					}
 				}
-				{
-					int oldstart = start;
-					start = j;
-					if (j == oldstart) break; /* нет прогресса */
+				if (nsj) {
+					int si;
+					printf("        except _LongJmp as _lj:\n");
+					printf("            _sje = _sj.get(_lj.buf)\n");
+					printf("            if _sje is None: raise\n");
+					printf("            pc = _sje[0]\n");
+					if (hasframe)
+						printf("            SP = _sje[1]\n");
+					for (si = 0; si < nsj; si++) {
+						if (!sj_lhs[si])
+							continue;
+						printf("            %sif _sje[2] == %d:\n", si ? "el" : "", si);
+						emit_sj_assign(sj_lhs[si], "_lj.val", 16);
+					}
+					printf("            continue\n");
 				}
 			}
 			if (fname[0] && strcmp(fname, "_main") == 0) {
