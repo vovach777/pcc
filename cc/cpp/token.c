@@ -840,7 +840,11 @@ ident:		if (ISID0(t) == 0)
 					;
 				if (t == '(')
 					c2++, t = qcchar();
-				yynode.nd_val = lookup(readid(t), FIND) != NULL;
+				{	/* "defined" itself is not a macro */
+					struct symtab *dp = lookup(readid(t), FIND);
+					yynode.nd_val = dp != NULL &&
+					    dp->type != DEFLOC;
+				}
 				while ((t = qcchar()), ISWS(t))
 					;
 				if (c2) {

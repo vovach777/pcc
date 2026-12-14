@@ -1683,6 +1683,11 @@ kfind(struct symtab *sp)
 		return getobuf(BNORMAL);
 
 	case DEFLOC:
+		/* "defined" is an operator only inside #if/#elif (handled by
+		 * yylex); elsewhere it is an ordinary identifier */
+		putstr(sp->namep);
+		return NULL;
+
 	case OBJCT:
 		l = blkget(sp, 0);
 		ib = macrepbuf(sp);
@@ -1779,6 +1784,7 @@ submac(struct symtab *sp, int lvl, register struct iobuf *ib, int l)
 		ob = getobuf(BNORMAL);
 		break;
 	case DEFLOC:
+		return NULL;    /* not a macro: the caller keeps the name */
 	case OBJCT:
 		bl = blkget(sp, l);
 		ib = macrepbuf(sp);

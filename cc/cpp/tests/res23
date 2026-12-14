@@ -1,0 +1,13 @@
+
+# 1 "<command line>"
+
+# 1 "<stdin>"
+
+int defined;
+int main(){ defined = 5; return defined; }
+
+int y = defined;
+
+int z = 1 + defined;
+
+int ok;
