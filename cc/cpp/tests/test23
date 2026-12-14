@@ -1,0 +1,14 @@
+/* "defined" is an operator only in #if/#elif */
+int defined;
+int main(){ defined = 5; return defined; }
+#define X defined
+int y = X;
+#define F(a) a + defined
+int z = F(1);
+#if defined(X) && defined X && !defined(defined)
+int ok;
+#endif
+#define D(m) defined(m)
+#if D(X)
+int bad;
+#endif
