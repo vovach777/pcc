@@ -240,6 +240,11 @@ static Node *parse_node(void)
 	} else if (op != 2 && op != 4) {
 		while (*p == ' ') p++;
 		n->rval = strtoll(p, &save, 10); p = save;
+		/* договор IR: все обращения выровнены (невыровненное фронтенд
+		 * сам переводит в копию STASG); метку у UMUL не принимаем --
+		 * её ставит только fuse_pk для свёрнутой копии */
+		if (op == 23)
+			n->rval = 0;
 	}
 	if (op == 2 || op == 4 || op == 53 || op == 9) {
 		while (*p == ' ') p++;
@@ -1157,14 +1162,10 @@ static int nowrapv;             /* -fno-wrapv: без заворота signed in
 #define TBW_MAX 256
 static unsigned char tbw[TBW_MAX];   /* известная ширина в битах (0 = неизвестно) */
 static unsigned char tsgn[TBW_MAX];  /* 1 = signed, 2 = unsigned, 0 = неизвестно */
-static unsigned char taln_m[TBW_MAX]; /* известный модуль выравнивания tN (степень 2, <=16) */
-static unsigned char taln_r[TBW_MAX]; /* известный остаток tN mod taln_m */
 static void tbw_reset(void)
 {
 	memset(tbw, 0, sizeof(tbw));
 	memset(tsgn, 0, sizeof(tsgn));
-	memset(taln_m, 0, sizeof(taln_m));
-	memset(taln_r, 0, sizeof(taln_r));
 }
 
 /* маска ширины b: для 32/64 используем глобальные _M32/_M64 */
@@ -1224,7 +1225,7 @@ static void w_close(int b)
 enum { AK_CONST, AK_FB, AK_EXPR };
 static int noviews;             /* -noviews: прежние _ld/_st через struct */
 static int nofuse;              /* -nofuse: без свёртки копий через слот (fuse_pk) */
-static int faligned = 1;        /* естественное выравнивание по умолчанию; -funaligned отключает */
+static int trapal;              /* -trap: проверять выравнивание быстрых обращений (UB -- ошибка) */
 
 static int has_call(Node *n)
 {
@@ -1232,59 +1233,6 @@ static int has_call(Node *n)
 	if (n->op >= 41 && n->op <= 46) return 1;
 	if (is_leaf(n->op)) return 0;
 	return has_call(n->l) || (is_binary(n->op) && has_call(n->r));
-}
-
-/* модуль m (степень двойки, <= 16) и остаток r адреса, известные статически */
-static void aln(Node *n, int *m, long long *r)
-{
-	int m1, m2;
-	long long r1, r2;
-	*m = 1; *r = 0;
-	if (!n) return;
-	switch (n->op) {
-	case 4:
-		if (!n->name[0]) { *m = 16; *r = n->val & 15; }
-		else {
-			long long a = static_addr(n->name);
-			if (a >= 0) { *m = 16; *r = (a + n->val) & 15; }
-		}
-		return;
-	case 6:
-		if (n->rval == 5) { *m = 16; *r = 0; }     /* fb выровнен по 16 */
-		return;
-	case 8:
-		if (n->rval >= 0 && n->rval < TBW_MAX && taln_m[n->rval] > 1) {
-			*m = taln_m[n->rval];
-			*r = taln_r[n->rval];
-		}
-		return;
-	case 37:
-		if (n->l && (is_pointer(n->ty) || tybits(n->ty) >= tybits(n->l->ty)))
-			aln(n->l, m, r);
-		return;
-	case 10: case 11:
-		aln(n->l, &m1, &r1);
-		aln(n->r, &m2, &r2);
-		*m = m1 < m2 ? m1 : m2;
-		*r = (n->op == 10 ? r1 + r2 : r1 - r2) & (*m - 1);
-		return;
-	case 18:                                /* x << k */
-		if (n->r && n->r->op == 4 && !n->r->name[0] && n->r->val >= 0 && n->r->val < 8) {
-			aln(n->l, &m1, &r1);
-			*m = m1 << n->r->val;
-			if (*m > 16) *m = 16;
-			*r = (r1 << n->r->val) & (*m - 1);
-		}
-		return;
-	case 14:                                /* x * c */
-		if (n->r && n->r->op == 4 && !n->r->name[0] && n->r->val > 0) {
-			long long c = n->r->val, lo = c & -c;
-			aln(n->l, &m1, &r1);
-			*m = (int)(m1 * lo > 16 ? 16 : m1 * lo);
-			*r = (r1 * c) & (*m - 1);
-		}
-		return;
-	}
 }
 
 /* буква формата представления; 0 -- нет (16 байт) */
@@ -1308,20 +1256,25 @@ static void print_addr(int ak, long long av, Node *ae, int ty)
 }
 
 /* проверка, можно ли обратиться через базовый выровненный _V<L>0[idx] */
+/*
+ * Можно ли обратиться через выровненную вьюху.  Договор IR: обращение
+ * к объекту типа T выровнено по T (иначе это UB, его ловит -trap).
+ * unal -- только от fuse_pk: свёрнутая копия по адресу, который может
+ * быть невыровнен (упакованная структура, *(T *)(p + k)) -- через struct.
+ */
 static int can_vref(char L, int n, int ak, long long av, Node *ae, int unal)
 {
-	int m;
-	long long r;
 	if (L == 'B')
 		return 1;                       /* HEAP[addr] безопасен всегда */
 	if (ak == AK_EXPR && has_call(ae))
 		return 0;                       /* вызов может пересобрать HEAP */
 	if (n == 1)
 		return 1;                       /* _Vb0[addr] всегда выровнен */
-	if (ak == AK_CONST) { m = 16; r = av & 15; }
-	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
-	else { aln(ae, &m, &r); if (faligned && !unal && m < n) { m = n; r = 0; } }
-	return m >= n && (r & (n - 1)) == 0;
+	if (unal)
+		return 0;
+	if (ak == AK_CONST)                     /* адрес известен: проверим */
+		return (av & (n - 1)) == 0;
+	return 1;
 }
 
 /* обращение к выровненному объекту типа ty: печатает "HEAP[a]" или "_V<L>0[a >> sh]" */
@@ -1336,7 +1289,11 @@ static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
 	}
 	printf("_V%c0[", L);
 	if (ak == AK_CONST) printf("%lld", av >> sh);
-	else {
+	else if (trapal && sh && ak == AK_EXPR) {
+		printf("_al%d(", n);            /* невыровненный адрес -- ошибка */
+		print_addr(ak, av, ae, ty);
+		putchar(')');
+	} else {
 		if (sh) putchar('(');
 		print_addr(ak, av, ae, ty);
 		if (sh) printf(") >> %d", sh);
@@ -2554,17 +2511,11 @@ static void emit_stmt(Node *n)
 				return;
 			}
 			/* переменная: заворот по типу */
-			int am = 1;
-			long long ar = 0;
-			if (r >= 0 && r < TBW_MAX)
-				aln(n->r, &am, &ar);
 			pads(ind);
 			printf("t%d = ", r);
 			emit_wrapped(n->r, n->l->ty);
 			printf("\n");
 			if (r >= 0 && r < TBW_MAX) {
-				taln_m[r] = (unsigned char)am;
-				taln_r[r] = (unsigned char)ar;
 				int b = tybits(n->l->ty);
 				if (is_pointer(n->l->ty) || is_float(n->l->ty) || b == 0) {
 					tbw[r] = 0; tsgn[r] = 0;
@@ -3502,6 +3453,13 @@ static void emit_runtime(void)
 	       "                            _Si.unpack_from, _Sq.unpack_from)\n");
 	printf("_st1, _st2, _st4, _st8 = (_SB.pack_into, _SH.pack_into,\n"
 	       "                         _SI.pack_into, _SQ.pack_into)\n");
+	if (trapal)
+		printf("def _misal(a, n):\n"
+		    "    raise SystemExit('cc2.python -trap: misaligned %%d-byte "
+		    "access at address %%d' %% (n, a))\n"
+		    "def _al2(a):\n    if a & 1: _misal(a, 2)\n    return a >> 1\n"
+		    "def _al4(a):\n    if a & 3: _misal(a, 4)\n    return a >> 2\n"
+		    "def _al8(a):\n    if a & 7: _misal(a, 8)\n    return a >> 3\n");
 	printf("_ldf, _ldd = _Sf.unpack_from, _Sd.unpack_from\n");
 	printf("_stf, _std = _Sf.pack_into, _Sd.pack_into\n");
 	printf("M64 = (1 << 64) - 1\n");
@@ -3857,10 +3815,16 @@ int main(int argc, char **argv)
 			use_libpy = 1;          /* динамический импорт LibPy */
 		else if (strcmp(argv[1], "-fno-wrapv") == 0)
 			nowrapv = 1;            /* без заворота signed overflow */
-		else if (strcmp(argv[1], "-faligned") == 0)
-			faligned = 1;           /* естественное выравнивание (по умолчанию) */
-		else if (strcmp(argv[1], "-funaligned") == 0)
-			faligned = 0;           /* разрешить невыровненные обращения (pack(1), касты) */
+		else if (strcmp(argv[1], "-trap") == 0)
+			trapal = 1;             /* проверка выравнивания обращений */
+		else if (strcmp(argv[1], "-faligned") == 0 ||
+		    strcmp(argv[1], "-funaligned") == 0) {
+			fprintf(stderr, "cc2.python: %s: no longer supported -- the "
+			    "frontend lowers misaligned access (packed members, "
+			    "*(T *)(p + k)) to block copies; a misaligned access "
+			    "through a stored pointer is UB (see -trap)\n", argv[1]);
+			return 2;
+		}
 		else
 			break;
 		argv++;
