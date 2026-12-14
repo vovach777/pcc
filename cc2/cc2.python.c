@@ -1156,10 +1156,14 @@ static int nowrapv;             /* -fno-wrapv: без заворота signed in
 #define TBW_MAX 256
 static unsigned char tbw[TBW_MAX];   /* известная ширина в битах (0 = неизвестно) */
 static unsigned char tsgn[TBW_MAX];  /* 1 = signed, 2 = unsigned, 0 = неизвестно */
+static unsigned char taln_m[TBW_MAX]; /* известный модуль выравнивания tN (степень 2, <=16) */
+static unsigned char taln_r[TBW_MAX]; /* известный остаток tN mod taln_m */
 static void tbw_reset(void)
 {
 	memset(tbw, 0, sizeof(tbw));
 	memset(tsgn, 0, sizeof(tsgn));
+	memset(taln_m, 0, sizeof(taln_m));
+	memset(taln_r, 0, sizeof(taln_r));
 }
 
 /* маска ширины b: для 32/64 используем глобальные _M32/_M64 */
@@ -1218,6 +1222,7 @@ static void w_close(int b)
  */
 enum { AK_CONST, AK_FB, AK_EXPR };
 static int noviews;             /* -noviews: прежние _ld/_st через struct */
+static int faligned;            /* -faligned: естественное выравнивание по типу */
 
 static int has_call(Node *n)
 {
@@ -1244,6 +1249,16 @@ static void aln(Node *n, int *m, long long *r)
 		return;
 	case 6:
 		if (n->rval == 5) { *m = 16; *r = 0; }     /* fb выровнен по 16 */
+		return;
+	case 8:
+		if (n->rval >= 0 && n->rval < TBW_MAX && taln_m[n->rval] > 1) {
+			*m = taln_m[n->rval];
+			*r = taln_r[n->rval];
+		}
+		return;
+	case 37:
+		if (n->l && (is_pointer(n->ty) || tybits(n->ty) >= tybits(n->l->ty)))
+			aln(n->l, m, r);
 		return;
 	case 10: case 11:
 		aln(n->l, &m1, &r1);
@@ -1303,7 +1318,7 @@ static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
 	}
 	if (ak == AK_CONST) { m = 16; r = av & 15; }
 	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
-	else aln(ae, &m, &r);
+	else { aln(ae, &m, &r); if (faligned && m < n) { m = n; r = 0; } }
 	if (n == 1 || (m >= n && !(ak == AK_EXPR && has_call(ae)))) {
 		printf("_V%c%d[", L, (int)(r & (n - 1)));
 		if (ak == AK_CONST) printf("%lld", av >> sh);
@@ -2259,11 +2274,17 @@ static void emit_stmt(Node *n)
 				return;
 			}
 			/* переменная: заворот по типу */
+			int am = 1;
+			long long ar = 0;
+			if (r >= 0 && r < TBW_MAX)
+				aln(n->r, &am, &ar);
 			pads(ind);
 			printf("t%d = ", r);
 			emit_wrapped(n->r, n->l->ty);
 			printf("\n");
 			if (r >= 0 && r < TBW_MAX) {
+				taln_m[r] = (unsigned char)am;
+				taln_r[r] = (unsigned char)ar;
 				int b = tybits(n->l->ty);
 				if (is_pointer(n->l->ty) || is_float(n->l->ty) || b == 0) {
 					tbw[r] = 0; tsgn[r] = 0;
@@ -3508,6 +3529,8 @@ int main(int argc, char **argv)
 			use_libpy = 1;          /* динамический импорт LibPy */
 		else if (strcmp(argv[1], "-fno-wrapv") == 0)
 			nowrapv = 1;            /* без заворота signed overflow */
+		else if (strcmp(argv[1], "-faligned") == 0)
+			faligned = 1;           /* естественное выравнивание обращений к памяти */
 		else
 			break;
 		argv++;
