@@ -2746,100 +2746,99 @@ wrualfld(P1ND *val, P1ND *d, TWORD t, TWORD ct, int off, int fsz)
 }
 
 /*
- * Packed members of pointer or floating type (CAN_UNALIGN) are moved
- * through an unsigned integer of the same size: pointers by conversion,
- * floats through an aligned stack slot holding the bits.
+ * A possibly misaligned object (packed member or *(T *)(p + k), see
+ * CAN_UNALIGN) is moved as a block copy -- memcpy, in IR terms STASG --
+ * between its address and an aligned stack slot of its own type; the
+ * value is then an ordinary read or write of the slot.  Legal C, one
+ * mechanism for every type, and the backend expands the copy its own way
+ * (cc2.python: a HEAP slice, or struct pack/unpack for 2/4/8 bytes).
  */
-static TWORD
-pkbits(TWORD t)
-{
-	return tsize(t, 0, 0) == SZLONGLONG ? ULONGLONG : UNSIGNED;
-}
-
 static P1ND *
-pkslot(TWORD t)
+pkslot(TWORD t, union dimfun *df, struct ssdesc *ss)
 {
 	struct symtab *sp;
 
 	sp = getsymtab("0pk", SSTMT);
 	sp->stype = t;
 	sp->squal = 0;
-	sp->sdf = NULL;
-	sp->sss = NULL;
+	sp->sdf = df;
+	sp->sss = ss;
 	sp->sclass = AUTO;
 	sp->soffset = NOOFFSET;
 	oalloc(sp, &autooff);
 	return nametree(sp);
 }
 
-/* slot of bits seen as an object of type t */
+/* n-byte, byte-aligned block type for the copy */
+static struct ssdesc *
+pkblock(int sz)
+{
+	static struct ssdesc *bl[9];
+	struct ssdesc *ss;
+
+	if (sz <= 8 * SZCHAR && bl[sz / SZCHAR] != NULL)
+		return bl[sz / SZCHAR];
+	ss = memset(permalloc(sizeof(struct ssdesc)), 0, sizeof(struct ssdesc));
+	ss->sz = sz;
+	ss->al = ALCHAR;
+	if (sz <= 8 * SZCHAR)
+		bl[sz / SZCHAR] = ss;
+	return ss;
+}
+
+/* STASG: copy the block at address src to address dst */
 static P1ND *
-pkview(P1ND *slot, TWORD t)
+pkcopy(P1ND *dst, P1ND *src, int sz)
 {
-	P1ND *a = buildtree(ADDROF, slot, NULL);
+	struct ssdesc *ss = pkblock(sz);
+	struct tdef td[1];
+	P1ND *l;
 
-	return buildtree(UMUL, makety(a, mkqtyp(INCREF(t))), NULL);
+	td->type = PTR|STRTY;
+	td->qual = 0;
+	td->df = NULL;
+	td->ss = ss;
+	dst = makety(dst, td);
+	src = makety(src, td);
+	l = blk(UMUL, dst, NULL, td);
+	l->n_type = STRTY;
+	td->type = STRTY;
+	l = blk(STASG, l, src, td);
+	return clocal(l);
 }
 
-static int
-ispkother(P1ND *f)
-{
-	return f->n_op == FLD && (ISPTR(f->n_type) || ISFTY(f->n_type));
-}
-
-/* read of a packed pointer/float member: p is the FLD node */
+/* read of a full-width field f (CAN_UNALIGN): copy into a slot, read it */
 static void
 pkread(P1ND *p)
 {
-	TWORD t = p->n_type, it = pkbits(t);
-	int sz = (int)tsize(t, 0, 0);
-	P1ND *a, *ta, *bt, *bits, *res, *slot;
+	TWORD t = p->n_type;
+	int sz = (int)tsize(t, p->n_df, p->pss);
+	P1ND *a, *slot, *cp;
 
 	a = buildtree(ADDROF, p->n_left, NULL);
-	ta = tempnode(0, a->n_type, a->n_df, a->pss);
-	bt = buildtree(ASSIGN, p1tcopy(ta), a);
-	bits = rdualfld(ta, it, UCHAR, 0, sz);
-	if (ISPTR(t)) {
-		res = makety(bits, p->n_td);
-	} else {
-		slot = pkslot(it);
-		/* separate statements: buildtree(ADDROF) reuses its operand */
-		bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(slot), bits));
-		res = pkview(slot, t);
-	}
+	slot = pkslot(t, p->n_df, p->pss);
+	cp = pkcopy(buildtree(ADDROF, p1tcopy(slot), NULL), a, sz);
 	p->n_op = COMOP;
-	p->n_left = bt;
-	p->n_right = res;
+	p->n_left = cp;
+	p->n_right = slot;
 }
 
-/* assignment to a packed pointer/float member: p is the ASSIGN node */
+/* assignment to a full-width field: value into a slot, copy it out */
 static void
 pkwrite(P1ND *p)
 {
-	P1ND *f = p->n_left, *a, *ta, *tv, *ti, *bt, *slot, *ib, *w;
-	TWORD t = f->n_type, it = pkbits(t);
-	int sz = (int)tsize(t, 0, 0);
+	P1ND *f = p->n_left, *a, *slot, *bt, *cp;
+	TWORD t = f->n_type;
+	int sz = (int)tsize(t, f->n_df, f->pss);
 
-	tv = tempnode(0, t, f->n_df, f->pss);
-	bt = buildtree(ASSIGN, p1tcopy(tv), p->n_right);
+	slot = pkslot(t, f->n_df, f->pss);
+	bt = buildtree(ASSIGN, p1tcopy(slot), p->n_right);
 	a = buildtree(ADDROF, f->n_left, NULL);
 	p1nfree(f);
-	ta = tempnode(0, a->n_type, a->n_df, a->pss);
-	bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(ta), a));
-	if (ISPTR(t)) {
-		ib = makety(p1tcopy(tv), mkqtyp(it));
-	} else {
-		slot = pkslot(it);
-		bt = buildtree(COMOP, bt,
-		    buildtree(ASSIGN, pkview(p1tcopy(slot), t), p1tcopy(tv)));
-		ib = slot;
-	}
-	ti = tempnode(0, it, 0, 0);
-	bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(ti), ib));
-	w = wrualfld(ti, ta, it, UCHAR, 0, sz);
+	cp = pkcopy(a, buildtree(ADDROF, p1tcopy(slot), NULL), sz);
 	p->n_op = COMOP;
-	p->n_left = buildtree(COMOP, bt, w);
-	p->n_right = tv;
+	p->n_left = buildtree(COMOP, bt, cp);
+	p->n_right = slot;
 }
 
 /*
@@ -2852,9 +2851,9 @@ rmfldops(P1ND *p)
 	P1ND *q, *r, *t1, *t2, *bt;
 	int fsz, foff;
 
-	if (ispkother(p)) {
+	if (ispkfld(p)) {
 		pkread(p);
-	} else if (p->n_op == ASSIGN && ispkother(p->n_left)) {
+	} else if (p->n_op == ASSIGN && ispkfld(p->n_left)) {
 		pkwrite(p);
 	} else if (p->n_op == FLD) {
 		/* Rewrite a field read operation */
