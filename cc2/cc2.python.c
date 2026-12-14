@@ -1305,52 +1305,56 @@ static void print_addr(int ak, long long av, Node *ae, int ty)
 	else emit_expr(ae, ae ? ae->ty : ty);
 }
 
-/* обращение к объекту типа ty по адресу: печатает "VIEW[INDEX]" */
-static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty, int unal)
+/* проверка, можно ли обратиться через базовый выровненный _V<L>0[idx] */
+static int can_vref(char L, int n, int ak, long long av, Node *ae, int unal)
 {
-	int sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : 3, m;
+	int m;
 	long long r;
+	if (L == 'B')
+		return 1;                       /* HEAP[addr] безопасен всегда */
+	if (ak == AK_EXPR && has_call(ae))
+		return 0;                       /* вызов может пересобрать HEAP */
+	if (n == 1)
+		return 1;                       /* _Vb0[addr] всегда выровнен */
+	if (ak == AK_CONST) { m = 16; r = av & 15; }
+	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
+	else { aln(ae, &m, &r); if (faligned && !unal && m < n) { m = n; r = 0; } }
+	return m >= n && (r & (n - 1)) == 0;
+}
+
+/* обращение к выровненному объекту типа ty: печатает "HEAP[a]" или "_V<L>0[a >> sh]" */
+static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
+{
+	int sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : 3;
 	if (L == 'B') {                         /* байт без знака -- сам HEAP */
 		printf("HEAP[");
 		print_addr(ak, av, ae, ty);
 		putchar(']');
 		return;
 	}
-	if (ak == AK_CONST) { m = 16; r = av & 15; }
-	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
-	else { aln(ae, &m, &r); if (faligned && !unal && m < n) { m = n; r = 0; } }
-	if (n == 1 || (m >= n && !(ak == AK_EXPR && has_call(ae)))) {
-		printf("_V%c%d[", L, (int)(r & (n - 1)));
-		if (ak == AK_CONST) printf("%lld", av >> sh);
-		else {
-			if (sh) putchar('(');
-			print_addr(ak, av, ae, ty);
-			if (sh) printf(") >> %d", sh);
-		}
-		putchar(']');
-		return;
-	}
-	{
-		int q = ++qnum;
-		printf("_V%c[(qa%d := ", L, q);
+	printf("_V%c0[", L);
+	if (ak == AK_CONST) printf("%lld", av >> sh);
+	else {
+		if (sh) putchar('(');
 		print_addr(ak, av, ae, ty);
-		printf(") & %d][qa%d >> %d]", n - 1, q, sh);
+		if (sh) printf(") >> %d", sh);
 	}
+	putchar(']');
 }
 
-/* чтение: 1 -- выведено, 0 -- нет представления (16 байт / -noviews) */
+/* чтение: 1 -- выведено через 9 базовых вьюх, 0 -- откат к _ldN (struct.Struct) */
 static int emit_vload(int ty, int ak, long long av, Node *ae, int unal)
 {
 	char L = vletter(ty, 0);
 	int n = objbytes(ty), b = tybits(ty);
-	if (noviews || !L) return 0;
+	if (noviews || !L || !can_vref(L, n, ak, av, ae, unal)) return 0;
 	if (!is_pointer(ty) && !is_float(ty) && !is_unsigned(ty) && b != 8 * n) {
 		w_open();
-		emit_vref(L, n, ak, av, ae, ty, unal);
+		emit_vref(L, n, ak, av, ae, ty);
 		w_close(b);
 		return 1;
 	}
-	emit_vref(L, n, ak, av, ae, ty, unal);
+	emit_vref(L, n, ak, av, ae, ty);
 	return 1;
 }
 
@@ -1440,16 +1444,18 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 			ak = AK_FB; av = off;
 		} else
 			ae = lhs->l;
-		emit_vref(L, n, ak, av, ae, ty, lhs->op == 23 && lhs->rval != 0);
-		printf(" = ");
-		if (!nomask) putchar('(');
-		emit_expr(rhs, rty);
-		if (!nomask) {
-			printf(") & ");
-			if (is_pointer(ty)) printf("_M64");
-			else emit_mask(b);
+		if (can_vref(L, n, ak, av, ae, lhs->op == 23 && lhs->rval != 0)) {
+			emit_vref(L, n, ak, av, ae, ty);
+			printf(" = ");
+			if (!nomask) putchar('(');
+			emit_expr(rhs, rty);
+			if (!nomask) {
+				printf(") & ");
+				if (is_pointer(ty)) printf("_M64");
+				else emit_mask(b);
+			}
+			return;
 		}
-		return;
 	}
 
 	if (is_pointer(ty)) printf("_st8(HEAP, ");
@@ -1474,15 +1480,18 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 		emit_expr(lhs->l, lhs->l ? lhs->l->ty : ty);
 
 	printf(", ");
-	emit_expr(rhs, rty);
 	if (n != 16 && !is_float(ty)) {
 		int nomask = is_pointer(ty) ? inrange(rhs, T_ULONGLONG)
 		                            : (is_unsigned(ty) && inrange(rhs, ty));
+		if (!nomask) putchar('(');
+		emit_expr(rhs, rty);
 		if (!nomask) {
-			printf(" & ");
+			printf(") & ");
 			if (is_pointer(ty)) printf("_M64");
 			else emit_mask(b);
 		}
+	} else {
+		emit_expr(rhs, rty);
 	}
 	printf(")");
 }
@@ -3076,8 +3085,6 @@ static void emit_runtime(void)
 	printf("_M32 = 0xffffffff\n_S32 = 0x80000000\n_M64 = 0xffffffffffffffff\n_S64 = 1 << 63\n");
 	printf("_VSPEC = (('b', 1), ('H', 2), ('h', 2), ('I', 4), ('i', 4), ('f', 4),\n"
 	       "          ('Q', 8), ('q', 8), ('d', 8))\n"
-	       "_VL = {f: [] for f, _ in _VSPEC}\n"
-	       "_Vb, _VH, _Vh, _VI, _Vi, _Vf, _VQ, _Vq, _Vd = (_VL[f] for f, _ in _VSPEC)\n"
 	       "_VHOLD = []\n"
 	       "def _vbuild():\n"
 	       "    base = memoryview(HEAP)\n"
@@ -3085,29 +3092,27 @@ static void emit_runtime(void)
 	       "    g = globals()\n"
 	       "    _VHOLD.append(base)\n"
 	       "    for f, sz in _VSPEC:\n"
-	       "        lst = _VL[f]\n"
-	       "        lst.clear()\n"
-	       "        for k in range(sz):\n"
-	       "            sl = base[k:k + ((n - k) // sz) * sz]\n"
-	       "            cv = sl.cast(f)\n"
+	       "        if n %% sz:\n"
+	       "            sl = base[:(n // sz) * sz]\n"
 	       "            _VHOLD.append(sl)\n"
-	       "            _VHOLD.append(cv)\n"
-	       "            lst.append(cv)\n"
-	       "            g['_V%%s%%d' %% (f, k)] = cv\n"
+	       "            cv = sl.cast(f)\n"
+	       "        else:\n"
+	       "            cv = base.cast(f)\n"
+	       "        _VHOLD.append(cv)\n"
+	       "        g['_V%%s0' %% f] = cv\n"
 	       "def _vrelease():\n"
 	       "    g = globals()\n"
-	       "    for f, sz in _VSPEC:\n"
-	       "        _VL[f].clear()\n"
-	       "        for k in range(sz):\n"
-	       "            g.pop('_V%%s%%d' %% (f, k), None)\n"
+	       "    for f, _ in _VSPEC:\n"
+	       "        g.pop('_V%%s0' %% f, None)\n"
 	       "    for mv in reversed(_VHOLD):\n"
 	       "        mv.release()\n"
 	       "    _VHOLD.clear()\n"
 	       "def _reserve(n):\n"
 	       "    if n > len(HEAP):\n"
 	       "        m = len(HEAP) * 3 // 2\n"
+	       "        t = ((n if n > m else m) + 7) & ~7\n"
 	       "        _vrelease()\n"
-	       "        HEAP.extend(bytes((n if n > m else m) - len(HEAP)))\n"
+	       "        HEAP.extend(bytes(t - len(HEAP)))\n"
 	       "        _vbuild()\n"
 	       "_vbuild()\n");
 	if (use_libpy) {
