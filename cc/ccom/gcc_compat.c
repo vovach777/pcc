@@ -649,11 +649,15 @@ gcc_tcattrfix(NODE *p)
 			oal = al;
 		if (mxal < oal)
 			mxal = oal;
-		if (sp->sclass & FIELD)
+		if (sp->sclass & FIELD) {
+			/* bitfields of a packed struct follow each other
+			 * bit by bit, as gcc lays them out */
 			sz = sp->sclass&FLDSIZ;
-		else
+			sp->soffset = upoff(sz, 1, &coff);
+		} else {
 			sz = (int)tsize(sp->stype, sp->sdf, sp->sss);
-		sp->soffset = upoff(sz, oal, &coff);
+			sp->soffset = upoff(sz, oal, &coff);
+		}
 		if (coff > csz)
 			csz = coff;
 		if (p->n_type == UNIONTY)

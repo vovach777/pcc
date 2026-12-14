@@ -998,6 +998,10 @@ soumemb(NODE *n, char *name, int class)
 		sp->sclass = (char)class;
 		falloc(sp, class&FLDSIZ, NIL);
 		al = talign(sp->stype, sp->sss);
+		if (rpole->pack && al > rpole->pack)
+			al = rpole->pack;
+		if (al < SZCHAR)
+			al = SZCHAR;
 		tsz = sp->sclass&FLDSIZ;
 	} else if (rpole->rsou == STNAME || rpole->rsou == UNAME) {
 		sp->sclass = rpole->rsou == STNAME ? MOS : MOU;
@@ -1454,7 +1458,9 @@ falloc(struct symtab *p, int w, NODE *pty)
 		return(0);
 	}
 
-	if (rpole->curpos%al + w > sz)
+	/* packed (attribute or #pragma pack): bitfields follow each other
+	 * bit by bit and may cross storage units, as gcc lays them out */
+	if (rpole->pack == 0 && rpole->curpos%al + w > sz)
 		SETOFF(rpole->curpos, al);
 	if (p == NULL) {
 		rpole->curpos += w;  /* we know it will fit */

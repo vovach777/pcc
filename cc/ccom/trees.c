@@ -1370,6 +1370,12 @@ stref(P1ND *p)
 		p = block(FLD, p, NULL, ftyp, 0, s->sss);
 		p->n_qual = td->qual;
 		p->n_rval = PKFIELD(fsz, s->soffset%fal);
+#if defined(GCC_COMPAT) && !defined(CAN_UNALIGN)
+		/* container may be misaligned or the field may cross it:
+		 * read and write it through a copy (rmfldops) */
+		if (xap == NULL && cs && (misal || cs->al < fal))
+			p->n_ap = attr_add(p->n_ap, attr_new(GCC_ATYP_PACKED, 1));
+#endif
 		/* make type int or some other signed type */
 		if (fsz < SZINT)
 			ftyp = INT;
@@ -1386,9 +1392,8 @@ stref(P1ND *p)
 		 * packed struct (or of one under #pragma pack) that may lie
 		 * off its natural alignment -- because its offset is not a
 		 * multiple of it, or because the struct itself is less aligned
-		 * than the member -- is turned into a full-width field.  The
-		 * field code below (rmfldops) then reads and writes it byte by
-		 * byte, as it already does for packed bitfields.
+		 * than the member -- is turned into a full-width field, which
+		 * rmfldops reads and writes through a block copy (pkread).
 		 */
 		TWORD mt = s->stype;
 		int mal, sal = cs ? (misal ? ALCHAR : cs->al) : 0;
@@ -2841,6 +2846,149 @@ pkwrite(P1ND *p)
 	p->n_right = slot;
 }
 
+#if TARGET_ENDIAN == TARGET_LE
+/*
+ * Packed bitfield whose container may be misaligned (CAN_UNALIGN): the
+ * n <= 9 bytes it covers are copied (STASG) into aligned unsigned slots
+ * and the bits are taken out with shifts and masks in unsigned long long;
+ * a write copies the changed bytes back.  Little-endian only: bit k of the
+ * field is bit k of the bytes read as one number.
+ */
+static TWORD
+pkuw(int n)
+{
+	return n == 1 ? UCHAR : n == 2 ? USHORT : n <= 4 ? UNSIGNED : ULONGLONG;
+}
+
+#define ULL(v)		xbcon((CONSZ)(v), NULL, ULONGLONG)
+#define ULLOP(o, a, b)	TYPMOD(o, a, b, ULONGLONG)
+
+/* slot holding the n bytes at address a + b0; statements go to *bt */
+static P1ND *
+pkbload(P1ND *a, int b0, int n, P1ND **bt)
+{
+	TWORD w = pkuw(n);
+	P1ND *slot = pkslot(w, NULL, NULL), *src, *e;
+
+	src = buildtree(PLUS, makety(p1tcopy(a), mkqtyp(PTR|UCHAR)), bcon(b0));
+	e = pkcopy(buildtree(ADDROF, p1tcopy(slot), NULL), src, n * SZCHAR);
+	if (n * SZCHAR < (int)tsize(w, 0, 0))
+		e = buildtree(COMOP,
+		    buildtree(ASSIGN, p1tcopy(slot), bcon(0)), e);
+	*bt = *bt ? buildtree(COMOP, *bt, e) : e;
+	return slot;
+}
+
+static void
+pkbstore(P1ND *a, int b0, int n, P1ND *slot, P1ND **bt)
+{
+	P1ND *dst, *e;
+
+	dst = buildtree(PLUS, makety(p1tcopy(a), mkqtyp(PTR|UCHAR)), bcon(b0));
+	e = pkcopy(dst, buildtree(ADDROF, slot, NULL), n * SZCHAR);
+	*bt = buildtree(COMOP, *bt, e);
+}
+
+/* the field's bits from v (unsigned long long) as a value of type t */
+static P1ND *
+pkbval(P1ND *v, int fsz, TWORD t)
+{
+	if (fsz < SZLONGLONG)
+		v = ULLOP(LS, v, bcon(SZLONGLONG - fsz));
+	if (ISUNSIGNED(t)) {
+		if (fsz < SZLONGLONG)
+			v = ULLOP(RS, v, bcon(SZLONGLONG - fsz));
+	} else {
+		v = makety(v, mkqtyp(LONGLONG));
+		if (fsz < SZLONGLONG)
+			v = TYPRS(v, bcon(SZLONGLONG - fsz), LONGLONG);
+	}
+	return makety(v, mkqtyp(t));
+}
+
+/* read: p is the FLD node, t the (promoted) result type */
+static void
+pkbfread(P1ND *p, TWORD t, int foff, int fsz)
+{
+	int b0 = foff / SZCHAR, bit = foff % SZCHAR;
+	int n = (bit + fsz + SZCHAR - 1) / SZCHAR;
+	P1ND *a, *ta, *bt, *lo, *hi, *v;
+
+	a = buildtree(ADDROF, p->n_left, NULL);
+	ta = tempnode(0, a->n_type, a->n_df, a->pss);
+	bt = buildtree(ASSIGN, p1tcopy(ta), a);
+	if (n <= 8) {
+		lo = pkbload(ta, b0, n, &bt);
+		v = makety(lo, mkqtyp(ULONGLONG));
+		if (bit)
+			v = ULLOP(RS, v, bcon(bit));
+	} else {
+		lo = pkbload(ta, b0, 8, &bt);
+		hi = pkbload(ta, b0 + 8, 1, &bt);
+		v = ULLOP(OR, ULLOP(RS, makety(lo, mkqtyp(ULONGLONG)), bcon(bit)),
+		    ULLOP(LS, makety(hi, mkqtyp(ULONGLONG)),
+		    bcon(SZLONGLONG - bit)));
+	}
+	p1tfree(ta);
+	p->n_op = COMOP;
+	p->n_left = bt;
+	p->n_right = pkbval(v, fsz, t);
+}
+
+/* write: p is ASSIGN(FLD, value) */
+static void
+pkbfwrite(P1ND *p, int foff, int fsz)
+{
+	int b0 = foff / SZCHAR, bit = foff % SZCHAR;
+	int n = (bit + fsz + SZCHAR - 1) / SZCHAR;
+	P1ND *f = p->n_left, *a, *ta, *tv, *bt, *lo, *hi, *nv, *vv;
+	TWORD t = p->n_type;
+	U_CONSZ m;
+
+	tv = tempnode(0, ULONGLONG, 0, 0);
+	bt = buildtree(ASSIGN, p1tcopy(tv),
+	    makety(p->n_right, mkqtyp(ULONGLONG)));
+	a = buildtree(ADDROF, f->n_left, NULL);
+	p1nfree(f);
+	ta = tempnode(0, a->n_type, a->n_df, a->pss);
+	bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(ta), a));
+	if (n <= 8) {
+		m = (fsz == SZLONGLONG ? ~(U_CONSZ)0 : ((U_CONSZ)1 << fsz) - 1)
+		    << bit;
+		lo = pkbload(ta, b0, n, &bt);
+		nv = ULLOP(OR, ULLOP(AND, makety(p1tcopy(lo), mkqtyp(ULONGLONG)),
+		    ULL(~m)), ULLOP(AND, ULLOP(LS, p1tcopy(tv), bcon(bit)), ULL(m)));
+		bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(lo),
+		    makety(nv, mkqtyp(lo->n_type))));
+		pkbstore(ta, b0, n, lo, &bt);
+	} else {
+		/* bits bit..63 of the first 8 bytes, 0..h-1 of the 9th */
+		int h = bit + fsz - SZLONGLONG;
+
+		lo = pkbload(ta, b0, 8, &bt);
+		hi = pkbload(ta, b0 + 8, 1, &bt);
+		m = ~(U_CONSZ)0 << bit;
+		nv = ULLOP(OR, ULLOP(AND, makety(p1tcopy(lo), mkqtyp(ULONGLONG)),
+		    ULL(~m)), ULLOP(LS, p1tcopy(tv), bcon(bit)));
+		bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(lo), nv));
+		m = ((U_CONSZ)1 << h) - 1;
+		vv = ULLOP(OR, ULLOP(AND, makety(p1tcopy(hi), mkqtyp(ULONGLONG)),
+		    ULL(~m)), ULLOP(AND, ULLOP(RS, p1tcopy(tv),
+		    bcon(SZLONGLONG - bit)), ULL(m)));
+		bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(hi),
+		    makety(vv, mkqtyp(UCHAR))));
+		pkbstore(ta, b0, 8, lo, &bt);
+		pkbstore(ta, b0 + 8, 1, hi, &bt);
+	}
+	p1tfree(ta);
+	p->n_op = COMOP;
+	p->n_left = bt;
+	p->n_right = pkbval(tv, fsz, t);
+}
+#undef ULL
+#undef ULLOP
+#endif
+
 /*
  * Rewrite bitfield operations to shifts.
  */
@@ -2868,6 +3016,19 @@ rmfldops(P1ND *p)
 				t++;
 		}
 
+#if defined(GCC_COMPAT) && !defined(UNALIGNED_ACCESS) && \
+    TARGET_ENDIAN == TARGET_LE
+		if (attr_find(p->n_ap, GCC_ATYP_PACKED)) {
+			/* q is the container address (ADDROF ate the UMUL) */
+			p->n_left = buildtree(UMUL, q, NULL);
+			pkbfread(p, t, foff, fsz);
+			if (fsz < SZINT)
+				p->n_right = makety(p->n_right, tdint);
+			if (p->n_type != INT)
+				p->n_right = makety(p->n_right, mkqtyp(p->n_type));
+			goto kids;
+		}
+#endif
 #ifdef GCC_COMPAT
 		if (attr_find(p->n_ap, GCC_ATYP_PACKED) &&
 		    coptype(q->n_op) != LTYPE) {
@@ -2902,6 +3063,13 @@ rmfldops(P1ND *p)
 		fsz = UPKFSZ(q->n_rval);
 		foff = UPKFOFF(q->n_rval);
 		t = q->n_left->n_type;
+#if defined(GCC_COMPAT) && !defined(UNALIGNED_ACCESS) && \
+    TARGET_ENDIAN == TARGET_LE
+		if (p->n_op == ASSIGN && attr_find(q->n_ap, GCC_ATYP_PACKED)) {
+			pkbfwrite(p, foff, fsz);
+			goto kids;
+		}
+#endif
 #if TARGET_ENDIAN == TARGET_BE
 		foff = (int)tsize(t, 0, 0) - fsz - foff;
 #endif
@@ -2955,28 +3123,28 @@ rmfldops(P1ND *p)
 				p = buildtree(AND, p,
 				    xbcon((1LL << fsz)-1, 0, t));
 		} else {
-			/* Correct value in case of signed bitfield.  */
-			if (t == LONGLONG)
-				fsz = SZLONGLONG - fsz;
-			else if (t == LONG)
-				fsz = SZLONG - fsz;
-			else
-				fsz = SZINT - fsz;
-			p = buildtree(LS, p, bcon(fsz));
+			/*
+			 * Correct value in case of signed bitfield: shift the
+			 * field to the top of an unsigned long long, convert,
+			 * shift back arithmetically (a signed << into the sign
+			 * bit would be undefined).
+			 */
+			int sh = SZLONGLONG - fsz;
+
+			p = makety(p, mkqtyp(ULONGLONG));
+			p = TYPLS(p, bcon(sh), ULONGLONG);
+			p = makety(p, mkqtyp(LONGLONG));
 #ifdef RS_DIVIDES
-			p = buildtree(RS, p, bcon(fsz));
+			p = TYPRS(p, bcon(sh), LONGLONG);
 #else
-			{
-				p = buildtree(DIV, p, xbcon((CONSZ)((U_CONSZ)1 << fsz), 0, t));
-				/* avoid wrong sign if divisor gets negative */
-				if ((t == LONGLONG && fsz == SZLONGLONG-1) ||
-				    (t == LONG && fsz == SZLONG-1) ||
-				    (t == INT && fsz == SZINT-1))
-					p = buildtree(UMINUS, p, NULL);
-			}
+			/* exact: the low sh bits are zero */
+			p = TYPMOD(DIV, p, xbcon((CONSZ)((U_CONSZ)1 << sh), 0,
+			    LONGLONG), LONGLONG);
 #endif
+			p = makety(p, mkqtyp(t));
 		}
 	}
+kids:
 	if (coptype(p->n_op) != LTYPE)
 		p->n_left = rmfldops(p->n_left);
 	if (coptype(p->n_op) == BITYPE)
