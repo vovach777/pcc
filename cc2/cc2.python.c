@@ -1223,6 +1223,7 @@ static void w_close(int b)
  */
 enum { AK_CONST, AK_FB, AK_EXPR };
 static int noviews;             /* -noviews: прежние _ld/_st через struct */
+static int nofuse;              /* -nofuse: без свёртки копий через слот (fuse_pk) */
 static int faligned = 1;        /* естественное выравнивание по умолчанию; -funaligned отключает */
 
 static int has_call(Node *n)
@@ -1587,6 +1588,275 @@ static int pure_addr(Node *n)
 		return pure_addr(n->l);
 	}
 	return 0;
+}
+
+/*
+ * Копия через выровненный слот (memcpy, STASG) от cc0 для невыровненного
+ * доступа: член упакованной структуры, *(T *)(p + k), упакованное битовое
+ * поле.  Чтение -- STASG(слот <- A, k), затем единственное чтение слота;
+ * запись -- слот = V, затем STASG(B <- слот).  Для k = 2/4/8 пара
+ * сворачивается в одно обращение struct (_ldN/_stN) прямо по A или B:
+ * слота нет, значение сразу в переменной Питона.
+ */
+static int frame_addr(Node *n, long long *c)
+{
+	if (!n || n->op != 11 || !n->l || n->l->op != 6 || n->l->rval != 5 ||
+	    !n->r || n->r->op != 4)
+		return 0;
+	*c = n->r->val;
+	return 1;
+}
+
+/*
+ * Слот: 'F' -- место кадра fb-c (pcc переиспользует его между
+ * операторами, поэтому ссылки считаются только в окне операторов);
+ * 'T' -- TEMP с взятым адресом (cc0 -xtemps; номер уникален в функции).
+ */
+typedef struct { int kind; long long v; } PkKey;
+
+static int pk_addr(Node *a, PkKey *k)
+{
+	if (frame_addr(a, &k->v)) {
+		k->kind = 'F';
+		return 1;
+	}
+	if (a && a->op == 58 && a->l && a->l->op == 8) {
+		k->kind = 'T';
+		k->v = a->l->rval;
+		return 1;
+	}
+	return 0;
+}
+
+static int pk_obj(Node *o, PkKey *k)
+{
+	if (!o)
+		return 0;
+	if (o->op == 23)
+		return pk_addr(o->l, k);
+	if (o->op == 8) {
+		k->kind = 'T';
+		k->v = o->rval;
+		return 1;
+	}
+	if (o->op == 7 && o->rval == 5) {
+		k->kind = 'F';
+		k->v = -o->val;
+		return 1;
+	}
+	return 0;
+}
+
+static int pk_same(PkKey *a, PkKey *b)
+{
+	return a->kind == b->kind && a->v == b->v;
+}
+
+/* типизированное обращение к другому месту кадра задевает слот 'F' */
+static void pk_hit(long long x, int w, PkKey *c, int k, int *other)
+{
+	if (c->kind == 'F' && x != c->v && -x < -c->v + k && -c->v < -x + w)
+		(*other)++;
+}
+
+static void pk_count(Node *n, PkKey *c, int k, int *exact, int *other)
+{
+	PkKey x;
+
+	if (!n)
+		return;
+	if (pk_addr(n, &x)) {                  /* адрес слота (в т.ч. утёкший) */
+		if (pk_same(&x, c))
+			(*exact)++;
+		return;
+	}
+	if (n->op == 8 || (n->op == 7 && n->rval == 5)) {
+		if (pk_obj(n, &x) && pk_same(&x, c))
+			(*exact)++;
+		else if (n->op == 7)
+			pk_hit(-n->val, objbytes(n->ty), c, k, other);
+		return;
+	}
+	if (n->op == 23 && frame_addr(n->l, &x.v))
+		pk_hit(x.v, objbytes(n->ty), c, k, other);
+	if (n->op == 50) {
+		if (n->l && n->l->op == 23 && frame_addr(n->l->l, &x.v))
+			pk_hit(x.v, n->ssz, c, k, other);
+		if (frame_addr(n->r, &x.v))
+			pk_hit(x.v, n->ssz, c, k, other);
+	}
+	if (is_leaf(n->op))
+		return;
+	pk_count(n->l, c, k, exact, other);
+	if (is_binary(n->op))
+		pk_count(n->r, c, k, exact, other);
+}
+
+/* узел чтения слота в дереве (UMUL адреса слота, TEMP, OREG кадра) */
+static Node *pk_find_read(Node *n, PkKey *c)
+{
+	PkKey x;
+	Node *r;
+
+	if (!n)
+		return NULL;
+	if ((n->op == 23 || n->op == 8 || n->op == 7) && pk_obj(n, &x) &&
+	    pk_same(&x, c))
+		return n;
+	if (is_leaf(n->op))
+		return NULL;
+	if ((r = pk_find_read(n->l, c)) != NULL)
+		return r;
+	return is_binary(n->op) ? pk_find_read(n->r, c) : NULL;
+}
+
+/* дерево без присваиваний и вызовов (кроме корневого присваивания) */
+static int pk_quiet(Node *n, int root)
+{
+	if (!n || is_leaf(n->op))
+		return 1;
+	if (n->op >= 41 && n->op <= 46)
+		return 0;
+	if (n->op == 49 || n->op == 50)
+		if (!root)
+			return 0;
+	return pk_quiet(n->l, 0) && (!is_binary(n->op) || pk_quiet(n->r, 0));
+}
+
+/* оператор: присваивание и вызов разрешены только на верхнем уровне */
+static int pk_quiet_stmt(Node *n)
+{
+	if (n && n->op == 49)
+		return pk_quiet(n->l, 0) && pk_quiet_stmt(n->r);
+	if (n && n->op >= 41 && n->op <= 46)
+		return pk_quiet(n->l, 0) && (!is_binary(n->op) || pk_quiet(n->r, 0));
+	return pk_quiet(n, 1);
+}
+
+/* STASG в слот кадра (копия чтения другого слота) */
+static int pk_isload(Node *n)
+{
+	PkKey x;
+
+	return n && n->op == 50 && pk_obj(n->l, &x);
+}
+
+/*
+ * Ссылки на слот: 'F' -- в операторах from..to (окно одного выражения
+ * cc0, то же смещение дальше -- уже другой слот), 'T' -- во всей функции.
+ */
+static int pk_refs(int from, int to, PkKey *c, int k, int *other)
+{
+	int i, exact = 0;
+
+	*other = 0;
+	if (c->kind == 'T')
+		from = 0, to = nitems - 1;
+	for (i = from; i <= to && i < nitems; i++)
+		if (items[i].kind == 0)
+			pk_count(items[i].n, c, k, &exact, other);
+	return exact;
+}
+
+static void pk_drop(int i)
+{
+	memmove(&items[i], &items[i + 1], (nitems - i - 1) * sizeof items[0]);
+	nitems--;
+}
+
+static int nfused;
+
+/* узел становится чтением/записью по адресу a (может быть невыровнен) */
+static void pk_at(Node *o, Node *a)
+{
+	o->op = 23;
+	o->val = 0;
+	o->l = a;
+	o->r = NULL;
+	o->rval = 1;
+}
+
+static void fuse_pk1(void);
+
+/* до неподвижной точки: свёртка записи открывает свёртку чтения перед ней */
+static void fuse_pk(void)
+{
+	int before;
+
+	do {
+		before = nfused;
+		fuse_pk1();
+	} while (nfused != before);
+}
+
+static void fuse_pk1(void)
+{
+	int i, other, k;
+	PkKey c, c2, x;
+	Node *s, *n, *rd;
+
+	for (i = 0; i + 1 < nitems; i++) {
+		if (items[i].kind != 0 || items[i + 1].kind != 0)
+			continue;
+		s = items[i].n;
+		n = items[i + 1].n;
+		/*
+		 * чтение: STASG(слот <- A, k); [другие такие же копии;]
+		 * оператор, читающий слот.  Копии между пишут только в свои
+		 * слоты, A они не задевают; вызов -- только на верхнем уровне
+		 * оператора, его аргументы вычисляются раньше.
+		 */
+		if (s->op == 50 && (k = s->ssz) && (k == 2 || k == 4 || k == 8) &&
+		    pk_obj(s->l, &c) && pk_quiet(s->r, 0)) {
+			int j = i + 1;
+
+			while (j < nitems && items[j].kind == 0 &&
+			    pk_isload(items[j].n) && !pk_find_read(items[j].n, &c))
+				j++;
+			if (j < nitems && items[j].kind == 0 &&
+			    pk_quiet_stmt(items[j].n) &&
+			    pk_refs(i, j, &c, k, &other) == 2 && other == 0 &&
+			    (rd = pk_find_read(items[j].n, &c)) != NULL &&
+			    objbytes(rd->ty) == k) {
+				pk_at(rd, s->r);
+				pk_drop(i);
+				nfused++;
+				i--;
+				continue;
+			}
+		}
+		/* запись: слот = V; STASG(B <- слот, k) [; слот] */
+		if (s->op == 49 && pk_obj(s->l, &c) && n->op == 50 &&
+		    (k = n->ssz) && (k == 2 || k == 4 || k == 8) &&
+		    objbytes(s->l->ty) == k && pk_addr(n->r, &c2) &&
+		    pk_same(&c, &c2) && n->l &&
+		    ((n->l->op == 23 && pure_addr(n->l->l)) || n->l->op == 2) &&
+		    pk_quiet(s->r, 0)) {
+			int ex = pk_refs(i, i + 2, &c, k, &other), dead = 0;
+			Node *d = i + 2 < nitems && items[i + 2].kind == 0 ?
+			    items[i + 2].n : NULL;
+
+			if (other != 0)
+				continue;
+			while (d && d->op == 37)        /* значение без пользы */
+				d = d->l;
+			if (ex == 3 && d && pk_obj(d, &x) && pk_same(&x, &c) &&
+			    (d->op == 23 || d->op == 8 || d->op == 7))
+				dead = 1;
+			else if (ex != 2)
+				continue;
+			if (n->l->op == 2) {    /* статический объект */
+				int ty = s->l->ty;
+				s->l = n->l;
+				s->l->ty = ty;
+			} else
+				pk_at(s->l, n->l->l);
+			if (dead)
+				pk_drop(i + 2);
+			pk_drop(i + 1);
+			nfused++;
+		}
+	}
 }
 
 /* адрес структуры-lvalue (левая часть STASG) */
@@ -3577,6 +3847,8 @@ int main(int argc, char **argv)
 			sstats = 1;
 		else if (strcmp(argv[1], "-noviews") == 0)
 			noviews = 1;
+		else if (strcmp(argv[1], "-nofuse") == 0)
+			nofuse = 1;
 		else if (strcmp(argv[1], "-nosharedtail") == 0)
 			nosharedtail = 1;
 		else if (strcmp(argv[1], "-noglobals") == 0)
@@ -3711,6 +3983,8 @@ int main(int argc, char **argv)
 			 * каждый параметр копируется во временную на входе, поэтому
 			 * в теле видны все параметры и их раскладка восстанавливается
 			 * точно -- как у вызывающего. */
+			if (!nofuse)
+				fuse_pk();
 			np = 0;
 			for (k = 0; k < nsa; k++)
 				addparam(saoff[k], sasz[k], PTY_STRUCT);
