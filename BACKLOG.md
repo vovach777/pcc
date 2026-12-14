@@ -11,6 +11,6 @@
 
 ## Maintenance & Optimizations
 
-- [ ] **Regenerate embedded standalone `LibPy` v2 in `cc2/cc2.python.c`** via `pcc/tools/gen_libpy.py` so standalone mode (without `-use-libpy`) includes v2 additions (`vsnprintf`, `errno_location`, `strto*`, `qsort`, `getenv`).
+- [x] (done in cc170813) **Regenerate embedded standalone `LibPy` v2 in `cc2/cc2.python.c`** via `pcc/tools/gen_libpy.py` so standalone mode (without `-use-libpy`) includes v2 additions (`vsnprintf`, `errno_location`, `strto*`, `qsort`, `getenv`).
 - [ ] **Eliminate redundant `CALL` argument copies (`t64+`) and `i++` temp shuffles** (`t1 = l128; t2 = t1; t1 = (t1 + 1); l128 = t1`).
 - [ ] **Skip mask on non-promoted global loads (`op == 2`)** in `inrange()` when `type_fits(r->ty, ty)` holds (e.g. `t1 = (_VQ0[72]) & _M64` → `t1 = _VQ0[72]`).
