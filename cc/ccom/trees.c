@@ -91,6 +91,7 @@ static int has_se(P1ND *p);
 static struct symtab *findmember(struct symtab *, char *);
 int inftn; /* currently between epilog/prolog */
 P1ND *cstknode(TWORD t, union dimfun *df, struct ssdesc *ap);
+static int ispkfld(P1ND *l);
 
 static char *tnames[] = {
 	"undef",
@@ -510,6 +511,22 @@ runtime:
 			break;
 
 		case ADDROF:
+			/* &p->m of a packed member that stref made a full-width
+			 * field (CAN_UNALIGN): the address of the member itself */
+			if (ispkfld(l)) {
+				P1ND *u = l->n_left;
+				struct tdef ut[1];
+
+				*ut = *u->n_td;
+				p1nfree(p);
+				p1nfree(l);
+				p = p1nfree(u);
+				p->n_type = INCREF(ut->type);
+				p->n_qual = INCQAL(ut->qual);
+				p->n_df = ut->df;
+				p->pss = ut->ss;
+				break;
+			}
 			switch( l->n_op ){
 
 			case UMUL:
@@ -1200,6 +1217,19 @@ offplus(P1ND *p, int off, struct tdef *td)
 	return buildtree(UMUL, p, NULL);
 }
 
+/*
+ * A packed struct member that stref turned into a full-width field
+ * (CAN_UNALIGN): still an ordinary object for & and sizeof.
+ */
+static int
+ispkfld(P1ND *l)
+{
+	return l->n_op == FLD && UPKFOFF(l->n_rval) == 0 &&
+	    l->n_left->n_op == UMUL &&
+	    attr_find(l->n_ap, GCC_ATYP_PACKED) != NULL &&
+	    UPKFSZ(l->n_rval) == (int)tsize(l->n_type, l->n_df, l->pss);
+}
+
 P1ND *
 stref(P1ND *p)
 {
@@ -1282,11 +1312,12 @@ stref(P1ND *p)
 		TWORD mt = s->stype;
 		int mal, sal = cs ? cs->al : 0;
 
-		if (sal == 0 || mt > BTMASK || mt < SHORT || mt > ULONGLONG) {
+		if (sal == 0 || !(ISPTR(mt) || (mt >= SHORT && mt <= ULONGLONG) ||
+		    mt == FLOAT || (ISFTY(mt) && tsize(mt, 0, 0) == SZLONGLONG))) {
 			p = offplus(p, off, td);
 		} else if ((mal = talign(mt, s->sss)) > sal || off % mal != 0) {
 			p = offplus(p, off, td);
-			p = block(FLD, p, NULL, mt, 0, s->sss);
+			p = block(FLD, p, NULL, mt, s->sdf, s->sss);
 			p->n_qual = td->qual;
 			p->n_rval = PKFIELD((int)tsize(mt, 0, 0), 0);
 			p->n_ap = attr_add(p->n_ap, attr_new(GCC_ATYP_PACKED, 1));
@@ -2001,7 +2032,7 @@ doszof(P1ND *p)
 	TWORD ty;
 	P1ND *rv, *q;
 
-	if (p->n_op == FLD)
+	if (p->n_op == FLD && !ispkfld(p))
 		uerror("can't apply sizeof to bit-field");
 
 	/*
@@ -2635,6 +2666,103 @@ wrualfld(P1ND *val, P1ND *d, TWORD t, TWORD ct, int off, int fsz)
 }
 
 /*
+ * Packed members of pointer or floating type (CAN_UNALIGN) are moved
+ * through an unsigned integer of the same size: pointers by conversion,
+ * floats through an aligned stack slot holding the bits.
+ */
+static TWORD
+pkbits(TWORD t)
+{
+	return tsize(t, 0, 0) == SZLONGLONG ? ULONGLONG : UNSIGNED;
+}
+
+static P1ND *
+pkslot(TWORD t)
+{
+	struct symtab *sp;
+
+	sp = getsymtab("0pk", SSTMT);
+	sp->stype = t;
+	sp->squal = 0;
+	sp->sdf = NULL;
+	sp->sss = NULL;
+	sp->sclass = AUTO;
+	sp->soffset = NOOFFSET;
+	oalloc(sp, &autooff);
+	return nametree(sp);
+}
+
+/* slot of bits seen as an object of type t */
+static P1ND *
+pkview(P1ND *slot, TWORD t)
+{
+	P1ND *a = buildtree(ADDROF, slot, NULL);
+
+	return buildtree(UMUL, makety(a, mkqtyp(INCREF(t))), NULL);
+}
+
+static int
+ispkother(P1ND *f)
+{
+	return f->n_op == FLD && (ISPTR(f->n_type) || ISFTY(f->n_type));
+}
+
+/* read of a packed pointer/float member: p is the FLD node */
+static void
+pkread(P1ND *p)
+{
+	TWORD t = p->n_type, it = pkbits(t);
+	int sz = (int)tsize(t, 0, 0);
+	P1ND *a, *ta, *bt, *bits, *res, *slot;
+
+	a = buildtree(ADDROF, p->n_left, NULL);
+	ta = tempnode(0, a->n_type, a->n_df, a->pss);
+	bt = buildtree(ASSIGN, p1tcopy(ta), a);
+	bits = rdualfld(ta, it, UCHAR, 0, sz);
+	if (ISPTR(t)) {
+		res = makety(bits, p->n_td);
+	} else {
+		slot = pkslot(it);
+		/* separate statements: buildtree(ADDROF) reuses its operand */
+		bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(slot), bits));
+		res = pkview(slot, t);
+	}
+	p->n_op = COMOP;
+	p->n_left = bt;
+	p->n_right = res;
+}
+
+/* assignment to a packed pointer/float member: p is the ASSIGN node */
+static void
+pkwrite(P1ND *p)
+{
+	P1ND *f = p->n_left, *a, *ta, *tv, *ti, *bt, *slot, *ib, *w;
+	TWORD t = f->n_type, it = pkbits(t);
+	int sz = (int)tsize(t, 0, 0);
+
+	tv = tempnode(0, t, f->n_df, f->pss);
+	bt = buildtree(ASSIGN, p1tcopy(tv), p->n_right);
+	a = buildtree(ADDROF, f->n_left, NULL);
+	p1nfree(f);
+	ta = tempnode(0, a->n_type, a->n_df, a->pss);
+	bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(ta), a));
+	if (ISPTR(t)) {
+		ib = makety(p1tcopy(tv), mkqtyp(it));
+	} else {
+		slot = pkslot(it);
+		bt = buildtree(COMOP, bt,
+		    buildtree(ASSIGN, pkview(p1tcopy(slot), t), p1tcopy(tv)));
+		ib = slot;
+	}
+	ti = tempnode(0, it, 0, 0);
+	bt = buildtree(COMOP, bt, buildtree(ASSIGN, p1tcopy(ti), ib));
+	w = wrualfld(ti, ta, it, UCHAR, 0, sz);
+	p->n_op = COMOP;
+	p->n_left = buildtree(COMOP, bt, w);
+	p->n_right = tv;
+}
+
+/*
  * Rewrite bitfield operations to shifts.
  */
 static P1ND *
@@ -2644,7 +2772,11 @@ rmfldops(P1ND *p)
 	P1ND *q, *r, *t1, *t2, *bt;
 	int fsz, foff;
 
-	if (p->n_op == FLD) {
+	if (ispkother(p)) {
+		pkread(p);
+	} else if (p->n_op == ASSIGN && ispkother(p->n_left)) {
+		pkwrite(p);
+	} else if (p->n_op == FLD) {
 		/* Rewrite a field read operation */
 		fsz = UPKFSZ(p->n_rval);
 		foff = UPKFOFF(p->n_rval);
