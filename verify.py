@@ -10,8 +10,19 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CC0 = os.path.join(HERE, "cc", "ccom", "python-unknown-linux-cc0.exe")
-GEN = os.path.join(HERE, "cc2.python.exe")
+
+
+def _bin(*parts):
+    base = os.path.join(HERE, *parts)
+    cands = (base + ".exe", base) if os.name == "nt" else (base, base + ".exe")
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return cands[0]
+
+
+CC0 = _bin("cc", "ccom", "python-unknown-linux-cc0")
+GEN = _bin("cc2.python")
 
 CASES = [
     ("return-const", "int main(void){return 3;}"),
@@ -193,7 +204,7 @@ def run_py(name, src, tmp):
     return r.returncode
 
 
-CPP = os.path.join(HERE, "cc", "cpp", "python-unknown-linux-cpp")
+CPP = _bin("cc", "cpp", "python-unknown-linux-cpp")
 INC = os.path.join(HERE, "arch", "python", "include")
 PROGS = os.path.join(HERE, "tests", "py")
 
