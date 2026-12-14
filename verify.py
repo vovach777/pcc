@@ -216,7 +216,8 @@ def run_prog(path, tmp):
     if r.returncode:
         return "cc0: " + r.stderr.decode(errors="replace")[:120]
     with open(base + ".py", "wb") as f:
-        r = subprocess.run([GEN, base + ".ir"], stdout=f, stderr=subprocess.PIPE)
+        gcmd = [GEN, "-funaligned", base + ".ir"] if os.path.basename(path) == "unaligned.c" else [GEN, base + ".ir"]
+        r = subprocess.run(gcmd, stdout=f, stderr=subprocess.PIPE)
     if r.returncode:
         return "gen: " + r.stderr.decode(errors="replace")[:120]
     p = subprocess.run([sys.executable, base + ".py"], capture_output=True)

@@ -1222,7 +1222,7 @@ static void w_close(int b)
  */
 enum { AK_CONST, AK_FB, AK_EXPR };
 static int noviews;             /* -noviews: прежние _ld/_st через struct */
-static int faligned;            /* -faligned: естественное выравнивание по типу */
+static int faligned = 1;        /* естественное выравнивание по умолчанию; -funaligned отключает */
 
 static int has_call(Node *n)
 {
@@ -1306,7 +1306,7 @@ static void print_addr(int ak, long long av, Node *ae, int ty)
 }
 
 /* обращение к объекту типа ty по адресу: печатает "VIEW[INDEX]" */
-static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
+static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty, int unal)
 {
 	int sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : 3, m;
 	long long r;
@@ -1318,7 +1318,7 @@ static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
 	}
 	if (ak == AK_CONST) { m = 16; r = av & 15; }
 	else if (ak == AK_FB) { m = 16; r = (-av) & 15; }
-	else { aln(ae, &m, &r); if (faligned && m < n) { m = n; r = 0; } }
+	else { aln(ae, &m, &r); if (faligned && !unal && m < n) { m = n; r = 0; } }
 	if (n == 1 || (m >= n && !(ak == AK_EXPR && has_call(ae)))) {
 		printf("_V%c%d[", L, (int)(r & (n - 1)));
 		if (ak == AK_CONST) printf("%lld", av >> sh);
@@ -1339,18 +1339,18 @@ static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
 }
 
 /* чтение: 1 -- выведено, 0 -- нет представления (16 байт / -noviews) */
-static int emit_vload(int ty, int ak, long long av, Node *ae)
+static int emit_vload(int ty, int ak, long long av, Node *ae, int unal)
 {
 	char L = vletter(ty, 0);
 	int n = objbytes(ty), b = tybits(ty);
 	if (noviews || !L) return 0;
 	if (!is_pointer(ty) && !is_float(ty) && !is_unsigned(ty) && b != 8 * n) {
 		w_open();
-		emit_vref(L, n, ak, av, ae, ty);
+		emit_vref(L, n, ak, av, ae, ty, unal);
 		w_close(b);
 		return 1;
 	}
-	emit_vref(L, n, ak, av, ae, ty);
+	emit_vref(L, n, ak, av, ae, ty, unal);
 	return 1;
 }
 
@@ -1440,7 +1440,7 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 			ak = AK_FB; av = off;
 		} else
 			ae = lhs->l;
-		emit_vref(L, n, ak, av, ae, ty);
+		emit_vref(L, n, ak, av, ae, ty, lhs->op == 23 && lhs->rval != 0);
 		printf(" = ");
 		if (!nomask) putchar('(');
 		emit_expr(rhs, rty);
@@ -1894,7 +1894,7 @@ static void emit_expr(Node *n, int ty)
 			    n->name);
 			exit(1);
 		}
-		if (emit_vload(n->ty, AK_CONST, a + (long long)n->val, NULL))
+		if (emit_vload(n->ty, AK_CONST, a + (long long)n->val, NULL, 0))
 			return;
 		k = emit_load_pre(n->ty);
 		printf("%lld", a + (long long)n->val);
@@ -1908,7 +1908,7 @@ static void emit_expr(Node *n, int ty)
 			return;
 		}
 		/* TEMP со взятым адресом: в слоте кадра */
-		if (emit_vload(n->ty, AK_FB, mtoff[m], NULL))
+		if (emit_vload(n->ty, AK_FB, mtoff[m], NULL, 0))
 			return;
 		k = emit_load_pre(n->ty);
 		printf("fb-%d", mtoff[m]);
@@ -1970,8 +1970,8 @@ static void emit_expr(Node *n, int ty)
 			printf("l%lld", off);
 			return;
 		}
-		if (slotoff(n, &off) ? emit_vload(ty2, AK_FB, off, NULL)
-		    : emit_vload(ty2, AK_EXPR, 0, n->l))
+		if (slotoff(n, &off) ? emit_vload(ty2, AK_FB, off, NULL, 0)
+		    : emit_vload(ty2, AK_EXPR, 0, n->l, n->rval != 0))
 			return;
 		k = emit_load_pre(ty2);
 		if (slotoff(n, &off)) printf("fb-%lld", off);
@@ -3530,7 +3530,9 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[1], "-fno-wrapv") == 0)
 			nowrapv = 1;            /* без заворота signed overflow */
 		else if (strcmp(argv[1], "-faligned") == 0)
-			faligned = 1;           /* естественное выравнивание обращений к памяти */
+			faligned = 1;           /* естественное выравнивание (по умолчанию) */
+		else if (strcmp(argv[1], "-funaligned") == 0)
+			faligned = 0;           /* разрешить невыровненные обращения (pack(1), касты) */
 		else
 			break;
 		argv++;
