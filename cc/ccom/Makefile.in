@@ -110,7 +110,7 @@ scan.c: $(srcdir)/scan.l
 # round 2: compile $(OBJS)
 #
 
-$(OBJS): $(HDRS) external.c cgram.c
+$(OBJS) $(OBJS1): $(HDRS) external.c cgram.c
 
 builtins.o: $(srcdir)/builtins.c
 	$(CC) $(CF0) $(CFLAGS) $(CPPFLAGS) -c -o $@ $(srcdir)/builtins.c

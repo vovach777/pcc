@@ -3415,6 +3415,9 @@ then :
   enableval=$enable_twopass; twopass=$enableval
 fi
 
+if test -z "$twopass" && test "$targmach" = "python"; then
+	twopass=yes
+fi
 if test "$twopass" = "yes"; then
 	ADD_CPPFLAGS="$ADD_CPPFLAGS -DTWOPASS";
 	CCNAMES='$(BINPREFIX)cc0$(EXEEXT) $(BINPREFIX)cc1$(EXEEXT)'

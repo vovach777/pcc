@@ -472,6 +472,9 @@ AC_ARG_ENABLE(twopass,
 	AS_HELP_STRING([--enable-twopass],
 		[Link PCC as a two-pass compiler]),
 	[twopass=$enableval], [])
+if test -z "$twopass" && test "$targmach" = "python"; then
+	twopass=yes
+fi
 if test "$twopass" = "yes"; then
 	ADD_CPPFLAGS="$ADD_CPPFLAGS -DTWOPASS";
 	CCNAMES='$(BINPREFIX)cc0$(EXEEXT) $(BINPREFIX)cc1$(EXEEXT)'

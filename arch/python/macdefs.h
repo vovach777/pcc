@@ -263,12 +263,19 @@ int COLORMAP(int c, int *r);
 
 /* Python target varargs: cc2.python unpacks *_va at fb + py_va_off, 8-byte slots */
 extern int py_va_off;
-struct bitable;
+#ifdef LANG_CXX
+#define P1ND struct node
+#else
+#define P1ND struct p1node
+#endif
+struct node;
 struct p1node;
-struct p1node *python_builtin_stdarg_start(const struct bitable *, struct p1node *);
-struct p1node *python_builtin_va_arg(const struct bitable *, struct p1node *);
-struct p1node *python_builtin_va_end(const struct bitable *, struct p1node *);
-struct p1node *python_builtin_va_copy(const struct bitable *, struct p1node *);
+struct bitable;
+P1ND *python_builtin_stdarg_start(const struct bitable *, P1ND *);
+P1ND *python_builtin_va_arg(const struct bitable *, P1ND *);
+P1ND *python_builtin_va_end(const struct bitable *, P1ND *);
+P1ND *python_builtin_va_copy(const struct bitable *, P1ND *);
+#undef P1ND
 #define TARGET_STDARGS
 #define TARGET_BUILTINS \
 	{ "__builtin_stdarg_start", python_builtin_stdarg_start, 0, 2, 0, VOID }, \
