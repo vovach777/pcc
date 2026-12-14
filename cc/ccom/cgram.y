@@ -2188,10 +2188,18 @@ eve(P1ND *p)
 		if ((r = gcc_eval_ticast(CAST, p1, p2)) != NULL)
 			break;
 #endif
-		p1 = buildtree(CAST, p1, p2);
-		p1nfree(p1->n_left);
-		r = p1->n_right;
-		p1nfree(p1);
+		{
+			/* (T *)q with T more aligned than *q: mark it, so an
+			 * immediate dereference reads by bytes (CAN_UNALIGN) */
+			int ma = misalcast(p1, p2);
+			p1 = buildtree(CAST, p1, p2);
+			p1nfree(p1->n_left);
+			r = p1->n_right;
+			p1nfree(p1);
+			if (ma && ISPTR(r->n_type))
+				r->n_ap = attr_add(r->n_ap,
+				    attr_new(ATTR_MISALIGN, 1));
+		}
 		break;
 
 

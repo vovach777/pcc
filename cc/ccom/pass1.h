@@ -425,6 +425,9 @@ int fldchk(int);
 int nncon(P1ND *);
 void cunput(char);
 P1ND *nametree(struct symtab *sp);
+int ismisal(P1ND *);
+int misalcast(P1ND *, P1ND *);
+P1ND *misalfld(P1ND *);
 void pass1_lastchance(struct interpass *);
 void fldty(struct symtab *p);
 struct suedef *sueget(struct suedef *p);
@@ -550,6 +553,7 @@ enum {	ATTR_FIRST = ATTR_MI_MAX + 1,
 
 	ATTR_P1LABELS,	/* used to store stuff while parsing */
 	ATTR_SONAME,	/* output name of symbol */
+	ATTR_MISALIGN,	/* pointer just cast from a less aligned pointer */
 
 #ifdef GCC_COMPAT
 	/* type attributes */

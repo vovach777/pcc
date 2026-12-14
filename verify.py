@@ -203,7 +203,10 @@ def run_prog(path, tmp):
     против gcc; сравниваются stdout и код возврата. None -- совпало,
     иначе строка с причиной."""
     base = os.path.join(tmp, "prog")
-    r = subprocess.run(["gcc", "-O2", "-w", path, "-o", base + ".exe", "-lm"],
+    # без strict aliasing: pcc-python его не использует, а тесты читают
+    # буферы char через приведённые указатели
+    r = subprocess.run(["gcc", "-O2", "-fno-strict-aliasing", "-w", path,
+                        "-o", base + ".exe", "-lm"],
                        capture_output=True)
     if r.returncode:
         return "gcc: " + r.stderr.decode(errors="replace")[:120]
@@ -216,7 +219,7 @@ def run_prog(path, tmp):
     if r.returncode:
         return "cc0: " + r.stderr.decode(errors="replace")[:120]
     with open(base + ".py", "wb") as f:
-        gcmd = [GEN, "-funaligned", base + ".ir"] if os.path.basename(path) == "unaligned.c" else [GEN, base + ".ir"]
+        gcmd = [GEN, base + ".ir"]
         r = subprocess.run(gcmd, stdout=f, stderr=subprocess.PIPE)
     if r.returncode:
         return "gen: " + r.stderr.decode(errors="replace")[:120]

@@ -666,6 +666,8 @@ runtime:
 	if (actions & CVTO)
 		p = oconvert(p);
 	p = clocal(p);
+	if (o == UMUL)
+		p = misalfld(p);
 
 #ifdef PCC_DEBUG
 	if (bdebug) {
@@ -1230,6 +1232,83 @@ ispkfld(P1ND *l)
 	    UPKFSZ(l->n_rval) == (int)tsize(l->n_type, l->n_df, l->pss);
 }
 
+/*
+ * A pointer that was just cast from a pointer to a less aligned type,
+ * possibly with an integer added (*(int *)(buf + 1), ((int *)p)[i]).
+ * The mark lives only in this expression: once the pointer is stored
+ * in a variable it is an ordinary pointer again, and a misaligned
+ * access through it is undefined (caught by the trap mode).
+ */
+int
+ismisal(P1ND *p)
+{
+	if (!ISPTR(p->n_type))
+		return 0;
+	if (attr_find(p->n_ap, ATTR_MISALIGN))
+		return 1;
+	if (p->n_op == PLUS || p->n_op == MINUS)
+		return ismisal(p->n_left) ||
+		    (p->n_op == PLUS && ismisal(p->n_right));
+	return 0;
+}
+
+/* alignment of the object a pointer of type t points to; 0 if unknown */
+static int
+ptalign(TWORD t, struct ssdesc *ss)
+{
+	TWORD d = DECREF(t);
+
+	if (ISFTN(d))
+		return 0;
+	if (d == VOID)
+		return ALCHAR;
+	if (!ISPTR(d) && !ISARY(d) && (BTYPE(d) == STRTY || BTYPE(d) == UNIONTY))
+		return ss && ss->al ? ss->al : 0;
+	return talign(d, ss);
+}
+
+/* cast of from to the type of to makes a possibly misaligned pointer */
+int
+misalcast(P1ND *to, P1ND *from)
+{
+	int a, b;
+
+	if (!ISPTR(to->n_type) || !ISPTR(from->n_type))
+		return 0;
+	if (ismisal(from))
+		return 1;
+	a = ptalign(to->n_type, to->pss);
+	b = ptalign(from->n_type, from->pss);
+	return a && b && a > b;
+}
+
+/* type that may be read or written byte by byte as a full-width field */
+static int
+pkable(TWORD t)
+{
+	return ISPTR(t) || (t >= SHORT && t <= ULONGLONG) || t == FLOAT ||
+	    (ISFTY(t) && tsize(t, 0, 0) == SZLONGLONG);
+}
+
+/* UMUL p through a possibly misaligned pointer: a full-width field */
+P1ND *
+misalfld(P1ND *p)
+{
+#ifndef CAN_UNALIGN
+	TWORD t = p->n_type;
+	struct tdef td[1];
+
+	if (p->n_op != UMUL || !pkable(t) || talign(t, p->pss) <= ALCHAR ||
+	    !ismisal(p->n_left))
+		return p;
+	*td = *p->n_td;
+	p = blk(FLD, p, NULL, td);
+	p->n_rval = PKFIELD((int)tsize(t, 0, 0), 0);
+	p->n_ap = attr_add(p->n_ap, attr_new(GCC_ATYP_PACKED, 1));
+#endif
+	return p;
+}
+
 P1ND *
 stref(P1ND *p)
 {
@@ -1240,6 +1319,7 @@ stref(P1ND *p)
 	OFFSZ off;
 	struct symtab *s;
 	struct ssdesc *cs;
+	int misal;
 
 	/* make p->x */
 	/* this is also used to reference automatic variables */
@@ -1248,6 +1328,7 @@ stref(P1ND *p)
 	p1nfree(p->n_right);
 	r = p1nfree(p);
 	cs = ISPTR(r->n_type) ? r->n_td->ss : NULL;
+	misal = ISPTR(r->n_type) && ismisal(r);
 #ifdef GCC_COMPAT
 	xap = attr_find(r->n_ap, GCC_ATYP_PACKED);
 #else
@@ -1310,10 +1391,9 @@ stref(P1ND *p)
 		 * byte, as it already does for packed bitfields.
 		 */
 		TWORD mt = s->stype;
-		int mal, sal = cs ? cs->al : 0;
+		int mal, sal = cs ? (misal ? ALCHAR : cs->al) : 0;
 
-		if (sal == 0 || !(ISPTR(mt) || (mt >= SHORT && mt <= ULONGLONG) ||
-		    mt == FLOAT || (ISFTY(mt) && tsize(mt, 0, 0) == SZLONGLONG))) {
+		if (sal == 0 || !pkable(mt)) {
 			p = offplus(p, off, td);
 		} else if ((mal = talign(mt, s->sss)) > sal || off % mal != 0) {
 			p = offplus(p, off, td);
