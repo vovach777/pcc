@@ -1150,10 +1150,24 @@ static int objbytes(int ty)
 	return tybytes(ty);
 }
 
-/* маска ширины b как Python-литерал */
+static int nowrapv;             /* -fno-wrapv: без заворота signed int overflow */
+
+/* отслеживание максимальной разрядности временных tN внутри базового блока */
+#define TBW_MAX 256
+static unsigned char tbw[TBW_MAX];   /* известная ширина в битах (0 = неизвестно) */
+static unsigned char tsgn[TBW_MAX];  /* 1 = signed, 2 = unsigned, 0 = неизвестно */
+static void tbw_reset(void)
+{
+	memset(tbw, 0, sizeof(tbw));
+	memset(tsgn, 0, sizeof(tsgn));
+}
+
+/* маска ширины b: для 32/64 используем глобальные _M32/_M64 */
 static void emit_mask(int b)
 {
 	int i;
+	if (b == 32) { printf("_M32"); return; }
+	if (b == 64) { printf("_M64"); return; }
 	if (b < 64) {
 		printf("0x%llx", (1ULL << b) - 1);
 		return;
@@ -1175,15 +1189,21 @@ static void u_close(int b)
 static void w_open(void) { printf("((("); }
 static void w_close(int b)
 {
-	if (b < 64)
-		printf(") + 0x%llx & ", 1ULL << (b - 1));
-	else
-		printf(") + (1 << %d) & ", b - 1);
-	emit_mask(b);
-	if (b < 64)
-		printf(") - 0x%llx)", 1ULL << (b - 1));
-	else
-		printf(") - (1 << %d))", b - 1);
+	if (b == 32)
+		printf(") + _S32 & _M32) - _S32)");
+	else if (b == 64)
+		printf(") + _S64 & _M64) - _S64)");
+	else {
+		if (b < 64)
+			printf(") + 0x%llx & ", 1ULL << (b - 1));
+		else
+			printf(") + (1 << %d) & ", b - 1);
+		emit_mask(b);
+		if (b < 64)
+			printf(") - 0x%llx)", 1ULL << (b - 1));
+		else
+			printf(") - (1 << %d))", b - 1);
+	}
 }
 
 /*
@@ -1367,10 +1387,29 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 	}
 
 	if (!noviews && L) {
-		/* VIEW[INDEX] = значение (маска -- как у _stN) */
-		int ak = AK_EXPR;
+		/* VIEW[INDEX] = значение; без маски если значение уже в диапазоне типа */
+		int ak = AK_EXPR, nomask = 0;
 		long long av = 0;
 		Node *ae = NULL;
+		if (is_float(ty))
+			nomask = 1;
+		else if (is_pointer(ty))
+			nomask = inrange(rhs, T_ULONGLONG);
+		else if (b == 8 * n) {
+			if (rhs && rhs->op == 8) {
+				int r = (int)rhs->rval;
+				if (r >= 0 && r < TBW_MAX && tbw[r] > 0 && tbw[r] <= b &&
+				    (tsgn[r] == 2 || (tsgn[r] == 1 && !nowrapv))) {
+					nomask = 1;
+					if (tsgn[r] == 1)
+						L = (n == 1 ? 'b' : n == 2 ? 'h' : n == 4 ? 'i' : 'q');
+					/* tsgn[r] == 2 -> unsigned L ('B'/'H'/'I'/'Q') */
+				}
+			} else if (inrange(rhs, ty)) {
+				nomask = 1;
+				L = vletter(ty, 0);     /* _Vb/_Vh/_Vi/_Vq для знаковых */
+			}
+		}
 		if (lhs->op == 2) {
 			av = static_addr(lhs->name);
 			if (av < 0) {
@@ -1388,11 +1427,11 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 			ae = lhs->l;
 		emit_vref(L, n, ak, av, ae, ty);
 		printf(" = ");
-		if (!is_float(ty)) putchar('(');
+		if (!nomask) putchar('(');
 		emit_expr(rhs, rty);
-		if (!is_float(ty)) {
+		if (!nomask) {
 			printf(") & ");
-			if (is_pointer(ty)) printf("0xffffffffffffffff");
+			if (is_pointer(ty)) printf("_M64");
 			else emit_mask(b);
 		}
 		return;
@@ -1422,9 +1461,13 @@ static void emit_mem_store(Node *lhs, Node *rhs, int rty)
 	printf(", ");
 	emit_expr(rhs, rty);
 	if (n != 16 && !is_float(ty)) {
-		printf(" & ");
-		if (is_pointer(ty)) printf("0xffffffffffffffff");
-		else emit_mask(b);
+		int nomask = is_pointer(ty) ? inrange(rhs, T_ULONGLONG)
+		                            : (is_unsigned(ty) && inrange(rhs, ty));
+		if (!nomask) {
+			printf(" & ");
+			if (is_pointer(ty)) printf("_M64");
+			else emit_mask(b);
+		}
 	}
 	printf(")");
 }
@@ -1484,7 +1527,7 @@ static void emit_param_store(int off, int ty)
 	}
 	n = objbytes(ty); b = tybits(ty); base = tybase(ty);
 	if (is_pointer(ty))
-		printf("_st8(HEAP, fb+%d, p%d & 0xffffffffffffffff)",
+		printf("_st8(HEAP, fb+%d, p%d & _M64)",
 		    off, off);
 	else if (base == T_FLOAT)
 		printf("_stf(HEAP, fb+%d, p%d)", off, off);
@@ -1576,10 +1619,34 @@ static void emit_stasg_stmt(Node *n)
 	printf(", %d)", k);
 }
 
+/* диапазон всех значений типа src является подмножеством диапазона dst */
+static int type_fits(int src, int dst)
+{
+	int sb, db, su, du;
+	if (src == dst)
+		return 1;
+	if (is_float(src) || is_float(dst))
+		return 0;
+	if (is_pointer(src))
+		return is_pointer(dst) || (is_unsigned(dst) && tybits(dst) >= 64);
+	if (is_pointer(dst))
+		return is_unsigned(src) && tybits(src) > 0 && tybits(src) <= 64;
+	sb = tybits(src);
+	db = tybits(dst);
+	if (sb == 0 || db == 0)
+		return 0;
+	su = is_unsigned(src);
+	du = is_unsigned(dst);
+	if (su == du)
+		return sb <= db;
+	if (su && !du)
+		return sb < db;
+	return 0;
+}
+
 /* значение rhs уже лежит в диапазоне типа ty (заворот не нужен) */
 static int inrange(Node *r, int ty)
 {
-	int po;
 	if (!r)
 		return 0;
 	if (is_compare(r->op))
@@ -1587,31 +1654,89 @@ static int inrange(Node *r, int ty)
 	switch (r->op) {
 	case 4:
 		if (r->name[0])
-			return 0;
+			return is_pointer(ty) || tybits(ty) >= 64;
+		if (is_pointer(ty))
+			return r->val >= 0;
 		if (is_unsigned(ty))
 			return r->val >= 0 && (tybits(ty) >= 64 ||
 			    r->val < (1LL << tybits(ty)));
 		return tybits(ty) >= 64 || (r->val >= -(1LL << (tybits(ty) - 1)) &&
 		    r->val < (1LL << (tybits(ty) - 1)));
+	case 6:         /* REG (fb): адрес кадра в HEAP */
+		return is_pointer(ty) || tybits(ty) >= 64;
 	case 41: case 42:       /* своя функция: возврат завёрнут */
-		return r->ty == ty && r->l && r->l->op == 4 &&
+		return type_fits(r->ty, ty) && r->l && r->l->op == 4 &&
 		    is_defined_fn(r->l->name);
-	case 8:         /* TEMP того же типа: завёрнут при своём присваивании */
-		return r->ty == ty;
+	case 8:         /* TEMP: завёрнут при своём присваивании */
+		return type_fits(r->ty, ty);
 	case 2:         /* глобал в Питоне: тоже */
-		return r->ty == ty && gpromoted(r->name);
-	case 23:        /* загрузка из памяти или промоутнутого параметра (нормализован в прологе) */
-		(void)po;
-		return r->ty == ty;
+		return type_fits(r->ty, ty) && gpromoted(r->name);
+	case 23:        /* загрузка из памяти или промоутнутого параметра */
+		return type_fits(r->ty, ty);
 	case 37: {      /* SCONV: W()/U(), кроме тождества signed -> шире */
 		int sb = r->l ? tybase(r->l->ty) : T_INT;
-		if (r->ty != ty)
+		if (!type_fits(r->ty, ty))
 			return 0;
-		if (is_unsigned(ty))
+		if (is_pointer(r->ty) || is_unsigned(r->ty))
 			return 1;
-		if (!is_unsigned(sb) && tybits(sb) && tybits(sb) < tybits(ty))
+		if (!is_unsigned(sb) && tybits(sb) && tybits(sb) < tybits(r->ty))
 			return inrange(r->l, r->l->ty);
 		return 1;
+	}
+	case 12:        /* DIV */
+		if (is_float(r->ty) || !type_fits(r->ty, ty))
+			return 0;
+		if (is_unsigned(r->ty))
+			return 1;
+		return inrange(r->l, r->ty) && r->r && r->r->op == 4 &&
+		    !r->r->name[0] && r->r->val != 0 && r->r->val != -1;
+	case 13:        /* MOD */
+		if (is_float(r->ty) || !type_fits(r->ty, ty))
+			return 0;
+		if (is_unsigned(r->ty))
+			return 1;
+		return inrange(r->l, r->ty) && r->r && r->r->op == 4 &&
+		    !r->r->name[0] && r->r->val != 0;
+	case 19:        /* RSH */
+		if (is_float(r->ty) || !type_fits(r->ty, ty))
+			return 0;
+		if (is_unsigned(r->ty))
+			return 1;
+		return inrange(r->l, r->ty) && r->r && r->r->op == 4 &&
+		    !r->r->name[0] && r->r->val >= 0;
+	case 15: {      /* AND */
+		int b = tybits(ty);
+		if (b == 0)
+			return 0;
+		if (r->r && r->r->op == 4 && !r->r->name[0] && r->r->val >= 0) {
+			if (is_unsigned(ty) && (b >= 64 || r->r->val < (1LL << b)))
+				return 1;
+			if (!is_unsigned(ty) && (b >= 64 || r->r->val < (1LL << (b - 1))))
+				return 1;
+		}
+		if (r->l && r->l->op == 4 && !r->l->name[0] && r->l->val >= 0) {
+			if (is_unsigned(ty) && (b >= 64 || r->l->val < (1LL << b)))
+				return 1;
+			if (!is_unsigned(ty) && (b >= 64 || r->l->val < (1LL << (b - 1))))
+				return 1;
+		}
+		return inrange(r->l, ty) && inrange(r->r, ty);
+	}
+	case 16: case 17:       /* OR / XOR */
+		return inrange(r->l, ty) && inrange(r->r, ty);
+	case 18: {      /* LSH: узкий tN << const в 64-бит (индексы массивов) */
+		if (tybits(ty) == 64 && r->r && r->r->op == 4 && !r->r->name[0] &&
+		    r->r->val >= 0 && r->r->val <= 31 &&
+		    r->l && r->l->op == 8 && r->l->rval >= 0 && r->l->rval < TBW_MAX &&
+		    tbw[r->l->rval] > 0) {
+			int bw = tbw[r->l->rval], sg = tsgn[r->l->rval], k = (int)r->r->val;
+			if (!is_unsigned(ty) && ((sg == 1 && bw + k <= 64) ||
+			    (sg == 2 && bw + k <= 63)))
+				return 1;
+			if (is_unsigned(ty) && sg == 2 && bw + k <= 64)
+				return 1;
+		}
+		return 0;
 	}
 	}
 	return 0;
@@ -1626,6 +1751,13 @@ static void emit_wrapped(Node *rhs, int ty)
 		emit_expr(rhs, ty);
 		return;
 	}
+	if (nowrapv && !is_unsigned(ty) && b >= 32 && rhs &&
+	    (rhs->op == 10 || rhs->op == 11 || rhs->op == 14 ||
+	     rhs->op == 18 || rhs->op == 21) &&
+	    !is_unsigned(rhs->ty) && tybits(rhs->ty) == b) {
+		emit_expr(rhs, ty);
+		return;
+	}
 	if (is_unsigned(ty)) {
 		putchar('(');
 		emit_expr(rhs, ty);
@@ -1636,15 +1768,21 @@ static void emit_wrapped(Node *rhs, int ty)
 	/* знаковый: ((x + 2^(b-1)) & (2^b - 1)) - 2^(b-1), без вызова W() */
 	printf("((");
 	emit_expr(rhs, ty);
-	if (b < 64)
-		printf(") + 0x%llx & ", 1ULL << (b - 1));
-	else
-		printf(") + (1 << %d) & ", b - 1);
-	emit_mask(b);
-	if (b < 64)
-		printf(") - 0x%llx", 1ULL << (b - 1));
-	else
-		printf(") - (1 << %d)", b - 1);
+	if (b == 32)
+		printf(") + _S32 & _M32) - _S32");
+	else if (b == 64)
+		printf(") + _S64 & _M64) - _S64");
+	else {
+		if (b < 64)
+			printf(") + 0x%llx & ", 1ULL << (b - 1));
+		else
+			printf(") + (1 << %d) & ", b - 1);
+		emit_mask(b);
+		if (b < 64)
+			printf(") - 0x%llx", 1ULL << (b - 1));
+		else
+			printf(") - (1 << %d)", b - 1);
+	}
 }
 
 static void emit_expr(Node *n, int ty)
@@ -1834,7 +1972,17 @@ static void emit_expr(Node *n, int ty)
 		int tb, sb, bits;
 		/* цель приведения -- own тип узла, а не тип объемлющего выражения */
 		int tty = n->ty;
-		if (is_pointer(tty)) { emit_expr(n->l, n->l ? n->l->ty : tty); return; }
+		if (is_pointer(tty)) {
+			if (!n->l || is_pointer(n->l->ty) || is_unsigned(n->l->ty) ||
+			    (n->l->op == 4 && !n->l->name[0] && n->l->val >= 0)) {
+				emit_expr(n->l, n->l ? n->l->ty : tty);
+				return;
+			}
+			u_open();
+			emit_expr(n->l, n->l->ty);
+			u_close(64);
+			return;
+		}
 		tb = tybase(tty);
 		sb = n->l ? tybase(n->l->ty) : T_INT;
 		if (tb == T_FLOAT || tb == T_DOUBLE || tb == T_LDOUBLE) {
@@ -1875,9 +2023,10 @@ static void emit_expr(Node *n, int ty)
 			u_close(tybits(tty));
 			return;
 		}
-		/* знаковое -> более широкое знаковое: регистр уже bigint, тождество */
-		if (!is_unsigned(sb) && tybits(sb) && tybits(sb) < bits) {
-			emit_expr(n->l, n->l ? n->l->ty : ty);
+		/* значение уже укладывается в целевой знаковый тип */
+		if (n->l && ((!is_unsigned(sb) && tybits(sb) && tybits(sb) < bits) ||
+		    inrange(n->l, tty))) {
+			emit_expr(n->l, n->l->ty);
 			return;
 		}
 		w_open();
@@ -2040,15 +2189,21 @@ static void emit_expr(Node *n, int ty)
 		}
 		if (uns && (is_compare(n->op) || n->op == 19 ||
 		    n->op == 12 || n->op == 13)) {
-			/* точка наблюдения: смотрят на биты значения -- приводим к N.
-			 * N берётся из типа самой операции. */
-			u_open();
+			/* точка наблюдения: маскируем только операнды, не гарантированно в [0, 2^N-1] */
+			int uty = is_pointer(ty) ? T_ULONGLONG :
+			          (nb == 8 ? T_UCHAR : nb == 16 ? T_USHORT :
+			           nb == 32 ? T_UNSIGNED : T_ULONGLONG);
+			int ml = !inrange(n->l, uty);
+			int mr = !inrange(n->r, uty);
+			if (!is_compare(n->op)) putchar('(');
+			if (ml) u_open();
 			emit_expr(n->l, ty);
-			u_close(nb);
+			if (ml) u_close(nb);
 			printf(" %s ", n->op == 12 ? "//" : op);
-			u_open();
+			if (mr) u_open();
 			emit_expr(n->r, ty);
-			u_close(nb);
+			if (mr) u_close(nb);
+			if (!is_compare(n->op)) putchar(')');
 			return;
 		}
 		/* остальные операции -- bigint без маски: она нужна только
@@ -2086,6 +2241,7 @@ static void emit_stmt(Node *n)
 			return;
 		}
 		if (n->l && n->l->op == 8) {
+			int r = (int)n->l->rval;
 			/* пропуск пустых самоприсваиваний tN = tN и безопасного расширения int->long long */
 			if (n->r && n->r->op == 8 && n->r->rval == n->l->rval &&
 			    (is_pointer(n->l->ty) || is_float(n->l->ty) || inrange(n->r, n->l->ty)))
@@ -2095,13 +2251,40 @@ static void emit_stmt(Node *n)
 			    !is_pointer(n->l->ty) && !is_float(n->l->ty) &&
 			    !is_float(n->r->l->ty) && !is_pointer(n->r->l->ty) &&
 			    is_unsigned(n->l->ty) == is_unsigned(n->r->l->ty) &&
-			    tybits(n->r->l->ty) > 0 && tybits(n->r->l->ty) <= tybits(n->l->ty))
+			    tybits(n->r->l->ty) > 0 && tybits(n->r->l->ty) <= tybits(n->l->ty)) {
+				if (r >= 0 && r < TBW_MAX && tbw[r] == 0) {
+					tbw[r] = (unsigned char)tybits(n->r->l->ty);
+					tsgn[r] = is_unsigned(n->r->l->ty) ? 2 : 1;
+				}
 				return;
+			}
 			/* переменная: заворот по типу */
 			pads(ind);
-			printf("t%d = ", (int)n->l->rval);
+			printf("t%d = ", r);
 			emit_wrapped(n->r, n->l->ty);
 			printf("\n");
+			if (r >= 0 && r < TBW_MAX) {
+				int b = tybits(n->l->ty);
+				if (is_pointer(n->l->ty) || is_float(n->l->ty) || b == 0) {
+					tbw[r] = 0; tsgn[r] = 0;
+				} else if (n->r && n->r->op == 37 && n->r->l &&
+				    !is_pointer(n->r->l->ty) && !is_float(n->r->l->ty) &&
+				    tybits(n->r->l->ty) > 0 && tybits(n->r->l->ty) < b &&
+				    inrange(n->r->l, n->l->ty)) {
+					tbw[r] = (unsigned char)tybits(n->r->l->ty);
+					tsgn[r] = is_unsigned(n->r->l->ty) ? 2 : 1;
+				} else if (n->r && n->r->op == 18 && n->r->r && n->r->r->op == 4 &&
+				    !n->r->r->name[0] && n->r->r->val >= 0 && n->r->r->val <= 31 &&
+				    n->r->l && n->r->l->op == 8 && n->r->l->rval >= 0 &&
+				    n->r->l->rval < TBW_MAX && tbw[n->r->l->rval] > 0 &&
+				    tbw[n->r->l->rval] + n->r->r->val <= b) {
+					tbw[r] = (unsigned char)(tbw[n->r->l->rval] + n->r->r->val);
+					tsgn[r] = tsgn[n->r->l->rval];
+				} else {
+					tbw[r] = (unsigned char)b;
+					tsgn[r] = is_unsigned(n->l->ty) ? 2 : 1;
+				}
+			}
 			return;
 		}
 		pads(ind);
@@ -2869,6 +3052,7 @@ static void emit_runtime(void)
 	/* представления memoryview тип x сдвиг (подход cpyast): _VI = [_VI0.._VI3]
 	 * и т.д.; пока они есть, bytearray не растёт -- при росте отпускаются и
 	 * строятся заново, рост x1.5 (иначе пересборка на каждый malloc) */
+	printf("_M32 = 0xffffffff\n_S32 = 0x80000000\n_M64 = 0xffffffffffffffff\n_S64 = 1 << 63\n");
 	printf("_VSPEC = (('b', 1), ('H', 2), ('h', 2), ('I', 4), ('i', 4), ('f', 4),\n"
 	       "          ('Q', 8), ('q', 8), ('d', 8))\n"
 	       "_VL = {f: [] for f, _ in _VSPEC}\n"
@@ -3322,6 +3506,8 @@ int main(int argc, char **argv)
 			noglobals = 1;          /* вся статика в HEAP */
 		else if (strcmp(argv[1], "-use-libpy") == 0)
 			use_libpy = 1;          /* динамический импорт LibPy */
+		else if (strcmp(argv[1], "-fno-wrapv") == 0)
+			nowrapv = 1;            /* без заворота signed overflow */
 		else
 			break;
 		argv++;
@@ -3552,7 +3738,13 @@ int main(int argc, char **argv)
 					if (is_pointer(pty[k]) || is_float(pty[k]))
 						continue;
 					b = tybits(pty[k]);
-					if (b > 0 && b < 64) {
+					if (b == 32) {
+						if (is_unsigned(pty[k]))
+							printf("    p%d &= _M32\n", poff[k]);
+						else
+							printf("    p%d = ((p%d + _S32) & _M32) - _S32\n",
+							    poff[k], poff[k]);
+					} else if (b > 0 && b < 64) {
 						if (is_unsigned(pty[k]))
 							printf("    p%d &= 0x%llx\n", poff[k], (1ULL << b) - 1);
 						else
@@ -3560,9 +3752,9 @@ int main(int argc, char **argv)
 							    poff[k], poff[k], 1ULL << (b - 1), (1ULL << b) - 1, 1ULL << (b - 1));
 					} else if (b == 64) {
 						if (is_unsigned(pty[k]))
-							printf("    p%d &= 0xffffffffffffffff\n", poff[k]);
+							printf("    p%d &= _M64\n", poff[k]);
 						else
-							printf("    p%d = ((p%d + (1 << 63)) & 0xffffffffffffffff) - (1 << 63)\n",
+							printf("    p%d = ((p%d + _S64) & _M64) - _S64\n",
 							    poff[k], poff[k]);
 					}
 					continue;
@@ -3578,7 +3770,7 @@ int main(int argc, char **argv)
 				printf("        elif isinstance(_vv, (bytes, bytearray)):\n");
 				printf("            HEAP[fb + %d + _vi * 8 : fb + %d + _vi * 8 + len(_vv)] = _vv\n", va_off, va_off);
 				printf("        else:\n");
-				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & 0xffffffffffffffff)\n", va_off);
+				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & _M64)\n", va_off);
 			}
 			/* проверка вызовов setjmp в теле функции */
 			int nsj = 0, sj_lab[MAXSJ];
@@ -3633,6 +3825,7 @@ int main(int argc, char **argv)
 					next = -1;
 					for (j = start + 1; j < nitems; j++)
 						if (items[j].kind == 1) { next = items[j].label; break; }
+					tbw_reset();
 					printf("%s        if pc == %d:\n", p4, lab);
 					if (lab == retlbl) {
 						/* хвост возврата: r0 = <значение>, затем выход */

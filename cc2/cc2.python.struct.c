@@ -1553,9 +1553,12 @@ static void s_emit_cond(int c)
 static void s_print(int h)
 {
 	int any = 0;
+	tbw_reset();
 	for (; h >= 0; h = sn[h].next) {
 		struct snode *x = &sn[h];
 		any = 1;
+		if (x->k != SN_STMT)
+			tbw_reset();
 		switch (x->k) {
 		case SN_STMT:
 			emit_stmt(x->n);
