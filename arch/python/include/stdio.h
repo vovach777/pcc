@@ -1,5 +1,9 @@
 #ifndef _PCC_PY_STDIO_H
 #define _PCC_PY_STDIO_H
+#ifndef _SIZE_T_DEFINED
+#define _SIZE_T_DEFINED
+typedef unsigned long size_t;
+#endif
 #define NULL 0
 /* FILE* -- номер потока общего stdio-ядра crt/stdio.py (как в cpyast):
  * 1 stdin, 2 stdout, 3 stderr, fopen даёт 4 и дальше, 0 -- ошибка */

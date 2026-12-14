@@ -1,5 +1,9 @@
 #ifndef _PCC_PY_STRING_H
 #define _PCC_PY_STRING_H
+#ifndef _SIZE_T_DEFINED
+#define _SIZE_T_DEFINED
+typedef unsigned long size_t;
+#endif
 int strlen(char *s);
 int strcmp(char *a, char *b);
 int strncmp(char *a, char *b, int n);
