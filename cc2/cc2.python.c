@@ -2929,7 +2929,7 @@ static void emit_libpy_stdio(void)
 	for (i = 0; src[i]; i++)
 		fputs(src[i], stdout);
 }
-/* libpy/libc.py (19892 B) sha256:97004baf8026d2e2 */
+/* libpy/libc.py (20589 B) sha256:a7d3b3cb1419a542 */
 static void emit_libpy_libc(void)
 {
 	static const char *src[] = {
@@ -3148,7 +3148,15 @@ static void emit_libpy_libc(void)
 		".find(bytes([c & 255]))\\n  return p + i if i >= 0 else 0\\n def signal(self, sig, handler):\\n  re",
 		"turn 0\\n def sigemptyset(self, s):\\n  return 0\\n def sigaction(self, sig, act, old):\\n  return 0",
 		"\\n def sem_init(self, sem, pshared, value):\\n  return 0\\n def sem_wait(self, sem):\\n  return 0\\n",
-		" def sem_post(self, sem):\\n  return 0\\n def sem_destroy(self, sem):\\n  return 0\\n\"\n",
+		" def sem_post(self, sem):\\n  return 0\\n def sem_destroy(self, sem):\\n  return 0\\n def memmove(se",
+		"lf, d, s, n):\\n  n = int(n)\\n  if n > 0:\\n   self._wb(d, self._rb(s, n))\\n  return d\\n def strpb",
+		"rk(self, s, accept):\\n  b = self._rc(s)\\n  acc = set(self._rc(accept))\\n  for i, ch in enumerate",
+		"(b):\\n   if ch in acc:\\n    return s + i\\n  return 0\\n def strerror(self, errnum):\\n  try:\\n   m",
+		"sg = os.strerror(int(errnum)).encode('utf-8', 'replace')\\n  except (ValueError, OSError):\\n   ms",
+		"g = f'Unknown error {int(errnum)}'.encode('ascii')\\n  buf = getattr(self, '_strerror_buf', 0)\\n ",
+		" if not buf:\\n   buf = self._strerror_buf = self._alloc_static(128)\\n  msg = msg[:127]\\n  self._",
+		"wb(buf, msg + b'\\\\x00')\\n  return buf\\n def isalnum(self, c):\\n  c = int(c)\\n  return 1 if 0 <= ",
+		"c < 128 and chr(c).isalnum() else 0\\n\"\n",
 		0
 	};
 	int i;
