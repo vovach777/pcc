@@ -3755,7 +3755,8 @@ static void emit_runtime(void)
 		       "def _qsort(base, nmemb, size, cmp_id): _lc.qsort(base, nmemb, size, _FTAB[cmp_id])\n"
 		       "_getcwd, _realpath, _remove, _fdopen = _lc.getcwd, _lc.realpath, _lc.remove, _lc.fdopen\n"
 		       "_strcpy, _strncpy, _strcat, _strrchr, _strdup = _lc.strcpy, _lc.strncpy, _lc.strcat, _lc.strrchr, _lc.strdup\n"
-		       "_memcmp, _memchr = _lc.memcmp, _lc.memchr\n"
+		       "_memcmp, _memchr, _memmove = _lc.memcmp, _lc.memchr, _lc.memmove\n"
+		       "_strpbrk, _strerror, _isalnum, _ldexpl = _lc.strpbrk, _lc.strerror, _lc.isalnum, _lm.ldexp\n"
 		       "_signal, _sigemptyset, _sigaction = _lc.signal, _lc.sigemptyset, _lc.sigaction\n"
 		       "_sem_init, _sem_wait, _sem_post, _sem_destroy = _lc.sem_init, _lc.sem_wait, _lc.sem_post, _lc.sem_destroy\n");
 	} else {
