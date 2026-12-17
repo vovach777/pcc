@@ -1161,6 +1161,7 @@ static int objbytes(int ty)
 	return tybytes(ty);
 }
 
+static int use_libpy;
 static int nowrapv;             /* -fno-wrapv: без заворота signed int overflow */
 
 /* отслеживание максимальной разрядности временных tN внутри базового блока */
@@ -1344,7 +1345,15 @@ static void emit_vref(char L, int n, int ak, long long av, Node *ae, int ty)
 		putchar(']');
 		return;
 	}
-	printf("_V%c0[", L);
+	if (use_libpy) {
+		const char *ma =
+		    L == 'b' ? "i8"  : L == 'h' ? "i16" : L == 'H' ? "u16" :
+		    L == 'i' ? "i32" : L == 'I' ? "u32" : L == 'q' ? "i64" :
+		    L == 'Q' ? "u64" : L == 'f' ? "f32" : "f64";
+		printf("M.%s[", ma);
+	} else {
+		printf("_V%c0[", L);
+	}
 	if (ak == AK_CONST) printf("%lld", av >> sh);
 	else {
 		if (sh) putchar('(');
@@ -3346,7 +3355,6 @@ static void emit_libpy_alloc(void)
 /* END GENERATED CRT */
 
 
-static int use_libpy;
 static int u_stdio, u_libc, u_libm, u_alloc;
 
 /* имя встречается в IR как NAME/ICON -- note_access уже собрал их все в acc
@@ -3424,54 +3432,48 @@ static void emit_runtime(void)
 	 * и т.д.; пока они есть, bytearray не растёт -- при росте отпускаются и
 	 * строятся заново, рост x1.5 (иначе пересборка на каждый malloc) */
 	printf("_M32 = 0xffffffff\n_S32 = 0x80000000\n_M64 = 0xffffffffffffffff\n_S64 = 1 << 63\n");
-	printf("_VSPEC = (('b', 1), ('H', 2), ('h', 2), ('I', 4), ('i', 4), ('f', 4),\n"
-	       "          ('Q', 8), ('q', 8), ('d', 8))\n"
-	       "_VHOLD = []\n"
-	       "def _vbuild():\n"
-	       "    base = memoryview(HEAP)\n"
-	       "    n = len(HEAP)\n"
-	       "    g = globals()\n"
-	       "    _VHOLD.append(base)\n"
-	       "    for f, sz in _VSPEC:\n"
-	       "        if n %% sz:\n"
-	       "            sl = base[:(n // sz) * sz]\n"
-	       "            _VHOLD.append(sl)\n"
-	       "            cv = sl.cast(f)\n"
-	       "        else:\n"
-	       "            cv = base.cast(f)\n"
-	       "        _VHOLD.append(cv)\n"
-	       "        g['_V%%s0' %% f] = cv\n"
-	       "def _vrelease():\n"
-	       "    g = globals()\n"
-	       "    for f, _ in _VSPEC:\n"
-	       "        g.pop('_V%%s0' %% f, None)\n"
-	       "    for mv in reversed(_VHOLD):\n"
-	       "        mv.release()\n"
-	       "    _VHOLD.clear()\n"
-	       "def _reserve(n):\n"
-	       "    if n > len(HEAP):\n"
-	       "        m = len(HEAP) * 3 // 2\n"
-	       "        t = ((n if n > m else m) + 7) & ~7\n"
-	       "        _vrelease()\n"
-	       "        HEAP.extend(bytes(t - len(HEAP)))\n"
-	       "        _vbuild()\n"
-	       "_vbuild()\n");
 	if (use_libpy) {
-		printf("if hasattr(_lrt.mem, 'add_grow_hooks'):\n"
-		       "    _lrt.mem.add_grow_hooks(_vrelease, _vbuild)\n"
-		       "    def _reserve(n): _lrt.mem.reserve(n)\n"
-		       "else:\n"
-		       "    _orig_reserve = _lrt.mem.reserve\n"
-		       "    def _reserve(n):\n"
-		       "        if n <= len(HEAP): return True\n"
-		       "        _vrelease()\n"
-		       "        _ok = _orig_reserve(n)\n"
-		       "        _vbuild()\n"
-		       "        return _ok\n"
-		       "    _lrt.heap._reserve = _reserve\n");
+		printf("M = _lrt.mem\n");
+		printf("_reserve = M.reserve\n");
 		printf("_heap = _lrt.heap\n");
 		printf("_alloc = _malloc = _heap.malloc\n"
 		       "_calloc, _realloc, _free = _heap.calloc, _heap.realloc, _heap.free\n");
+	} else {
+		printf("_VSPEC = (('b', 1), ('H', 2), ('h', 2), ('I', 4), ('i', 4), ('f', 4),\n"
+		       "          ('Q', 8), ('q', 8), ('d', 8))\n"
+		       "_VHOLD = []\n"
+		       "def _vbuild():\n"
+		       "    base = memoryview(HEAP)\n"
+		       "    n = len(HEAP)\n"
+		       "    g = globals()\n"
+		       "    _VHOLD.append(base)\n"
+		       "    for f, sz in _VSPEC:\n"
+		       "        if n %% sz:\n"
+		       "            sl = base[:(n // sz) * sz]\n"
+		       "            _VHOLD.append(sl)\n"
+		       "            cv = sl.cast(f)\n"
+		       "        else:\n"
+		       "            cv = base.cast(f)\n"
+		       "        _VHOLD.append(cv)\n"
+		       "        g['_V%%s0' %% f] = cv\n"
+		       "def _vrelease():\n"
+		       "    g = globals()\n"
+		       "    for f, _ in _VSPEC:\n"
+		       "        g.pop('_V%%s0' %% f, None)\n"
+		       "    for mv in reversed(_VHOLD):\n"
+		       "        mv.release()\n"
+		       "    _VHOLD.clear()\n"
+		       "def _reserve(n):\n"
+		       "    if n > len(HEAP):\n"
+		       "        m = len(HEAP) * 3 // 2\n"
+		       "        t = ((n if n > m else m) + 7) & ~7\n"
+		       "        _vrelease()\n"
+		       "        HEAP.extend(bytes(t - len(HEAP)))\n"
+		       "        _vbuild()\n"
+		       "_vbuild()\n");
+	}
+	if (use_libpy) {
+		/* _heap/_alloc/_malloc/_calloc/_realloc/_free уже привязаны выше */
 	} else if (u_alloc) {
 		printf("import types as _types\n");
 		emit_libpy_alloc();
