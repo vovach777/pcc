@@ -1564,7 +1564,6 @@ static void s_print(int h)
 			emit_stmt(x->n);
 			break;
 		case SN_RET:
-			if (s_hasframe) { pads(ind); printf("SP = fb - %d\n", s_frame); }
 			pads(ind); printf("return a0\n");
 			break;
 		case SN_EVAL:
@@ -1705,7 +1704,7 @@ static int emit_structured(int retlbl, int hasframe, int frame)
 	s_hasframe = hasframe;
 	s_frame = frame;
 	if (s_count_pc(body.h)) s_stat_partial++; else s_stat_struct++;
-	ind = 4;
+	ind = hasframe ? 8 : 4;
 	s_print(body.h);
 	ind = 12;
 	ok = 1;

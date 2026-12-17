@@ -3398,6 +3398,7 @@ static void scan_ir_usage(void)
 		if (ir_has_sym(libm_syms[i])) { u_libm = 1; break; }
 	for (i = 0; alloc_syms[i]; i++)
 		if (ir_has_sym(alloc_syms[i])) { u_alloc = 1; break; }
+	u_alloc = 1; /* стек 256*64 с fallback на _malloc/_free */
 	if (u_libc) { u_stdio = 1; u_alloc = 1; }
 }
 
@@ -3456,8 +3457,18 @@ static void emit_runtime(void)
 	       "        _vbuild()\n"
 	       "_vbuild()\n");
 	if (use_libpy) {
-		printf("_lrt.mem.add_grow_hooks(_vrelease, _vbuild)\n");
-		printf("def _reserve(n): _lrt.mem.reserve(n)\n");
+		printf("if hasattr(_lrt.mem, 'add_grow_hooks'):\n"
+		       "    _lrt.mem.add_grow_hooks(_vrelease, _vbuild)\n"
+		       "    def _reserve(n): _lrt.mem.reserve(n)\n"
+		       "else:\n"
+		       "    _orig_reserve = _lrt.mem.reserve\n"
+		       "    def _reserve(n):\n"
+		       "        if n <= len(HEAP): return True\n"
+		       "        _vrelease()\n"
+		       "        _ok = _orig_reserve(n)\n"
+		       "        _vbuild()\n"
+		       "        return _ok\n"
+		       "    _lrt.heap._reserve = _reserve\n");
 		printf("_heap = _lrt.heap\n");
 		printf("_alloc = _malloc = _heap.malloc\n"
 		       "_calloc, _realloc, _free = _heap.calloc, _heap.realloc, _heap.free\n");
@@ -4191,24 +4202,47 @@ int main(int argc, char **argv)
 					}
 				}
 			}
+			int heapframe = hasframe && (frame + psize > 256);
+			const char *fp = hasframe ? "    " : "";
+			if ((hasframe && !heapframe) || nsj)
+				printf("    global SP\n");
 			if (hasframe) {
-				printf("    global SP\n");
-				/* кадр в сырой памяти: локалы ниже fb, параметры выше */
-				printf("    fb = SP + %d\n", frame);
-				if (has_vararg)
-					printf("    SP = fb + %d + ((len(_va) * 8 + 15) & ~15)\n", psize);
-				else if (psize)
-					printf("    SP = fb + %d\n", psize);
-				else
-					printf("    SP = fb\n");
-				printf("    if SP > len(HEAP): _reserve(SP)\n");
-			} else if (nsj) {
-				printf("    global SP\n");
+				/* стек 256*64 (16 KiB): кадры > 256 Б сразу в кучу,
+				 * <= 256 Б на стек с fallback в кучу при _spn > HP;
+				 * освобождение и откат SP гарантированы в finally */
+				if (heapframe) {
+					if (has_vararg)
+						printf("    _hf = _malloc(%d + ((len(_va) * 8 + 15) & ~15))\n", frame + psize);
+					else
+						printf("    _hf = _malloc(%d)\n", frame + psize);
+					printf("    if not _hf: raise MemoryError(\"out of memory\")\n");
+					printf("    fb = _hf + %d\n", frame);
+				} else {
+					printf("    _sp0 = SP\n");
+					if (has_vararg) {
+						printf("    _fsz = %d + ((len(_va) * 8 + 15) & ~15)\n", frame + psize);
+						printf("    _spn = _sp0 + _fsz\n");
+					} else {
+						printf("    _spn = _sp0 + %d\n", frame + psize);
+					}
+					printf("    if _spn <= HP:\n");
+					printf("        fb = _sp0 + %d\n", frame);
+					printf("        SP = _spn\n");
+					printf("        _hf = 0\n");
+					printf("    else:\n");
+					if (has_vararg)
+						printf("        _hf = _malloc(_fsz)\n");
+					else
+						printf("        _hf = _malloc(%d)\n", frame + psize);
+					printf("        if not _hf: raise MemoryError(\"out of memory\")\n");
+					printf("        fb = _hf + %d\n", frame);
+				}
+				printf("    try:\n");
 			}
-			printf("    t0 = 0\n    a0 = 0\n");
+			printf("%s    t0 = 0\n%s    a0 = 0\n", fp, fp);
 			for (k = 0; k < nloc; k++)
 				if (!lbad[k])
-					printf("    l%lld = 0\n", loff[k]);
+					printf("%s    l%lld = 0\n", fp, loff[k]);
 			for (k = 0; k < np; k++) {
 				if (!pbad[k]) {
 					int b;
@@ -4217,50 +4251,50 @@ int main(int argc, char **argv)
 					b = tybits(pty[k]);
 					if (b == 32) {
 						if (is_unsigned(pty[k]))
-							printf("    p%d &= _M32\n", poff[k]);
+							printf("%s    p%d &= _M32\n", fp, poff[k]);
 						else
-							printf("    p%d = ((p%d + _S32) & _M32) - _S32\n",
-							    poff[k], poff[k]);
+							printf("%s    p%d = ((p%d + _S32) & _M32) - _S32\n",
+							    fp, poff[k], poff[k]);
 					} else if (b > 0 && b < 64) {
 						if (is_unsigned(pty[k]))
-							printf("    p%d &= 0x%llx\n", poff[k], (1ULL << b) - 1);
+							printf("%s    p%d &= 0x%llx\n", fp, poff[k], (1ULL << b) - 1);
 						else
-							printf("    p%d = ((p%d + 0x%llx) & 0x%llx) - 0x%llx\n",
-							    poff[k], poff[k], 1ULL << (b - 1), (1ULL << b) - 1, 1ULL << (b - 1));
+							printf("%s    p%d = ((p%d + 0x%llx) & 0x%llx) - 0x%llx\n",
+							    fp, poff[k], poff[k], 1ULL << (b - 1), (1ULL << b) - 1, 1ULL << (b - 1));
 					} else if (b == 64) {
 						if (is_unsigned(pty[k]))
-							printf("    p%d &= _M64\n", poff[k]);
+							printf("%s    p%d &= _M64\n", fp, poff[k]);
 						else
-							printf("    p%d = ((p%d + _S64) & _M64) - _S64\n",
-							    poff[k], poff[k]);
+							printf("%s    p%d = ((p%d + _S64) & _M64) - _S64\n",
+							    fp, poff[k], poff[k]);
 					}
 					continue;
 				}
-				printf("    ");
+				printf("%s    ", fp);
 				emit_param_store(poff[k], pty[k]);
 				printf("\n");
 			}
 			if (has_vararg) {
-				printf("    for _vi, _vv in enumerate(_va):\n");
-				printf("        if isinstance(_vv, float):\n");
-				printf("            _std(HEAP, fb + %d + _vi * 8, _vv)\n", va_off);
-				printf("        elif isinstance(_vv, (bytes, bytearray)):\n");
-				printf("            HEAP[fb + %d + _vi * 8 : fb + %d + _vi * 8 + len(_vv)] = _vv\n", va_off, va_off);
-				printf("        else:\n");
-				printf("            _st8(HEAP, fb + %d + _vi * 8, _vv & _M64)\n", va_off);
+				printf("%s    for _vi, _vv in enumerate(_va):\n", fp);
+				printf("%s        if isinstance(_vv, float):\n", fp);
+				printf("%s            _std(HEAP, fb + %d + _vi * 8, _vv)\n", fp, va_off);
+				printf("%s        elif isinstance(_vv, (bytes, bytearray)):\n", fp);
+				printf("%s            HEAP[fb + %d + _vi * 8 : fb + %d + _vi * 8 + len(_vv)] = _vv\n", fp, va_off, va_off);
+				printf("%s        else:\n", fp);
+				printf("%s            _st8(HEAP, fb + %d + _vi * 8, _vv & _M64)\n", fp, va_off);
 			}
 			/* структурный вывод; отказ или setjmp -- диспетчер pc */
 			if (!nostruct && nsj == 0 && emit_structured(retlbl, hasframe, frame))
 				start = nitems + 1;
 			else {
-				ind = nsj ? 16 : 12;
+				ind = (hasframe ? 4 : 0) + (nsj ? 16 : 12);
 				if (nsj)
-					printf("    _sj = {}\n");
-				printf("    pc = %d\n", nitems > 0 && items[0].kind == 1 ?
+					printf("%s    _sj = {}\n", fp);
+				printf("%s    pc = %d\n", fp, nitems > 0 && items[0].kind == 1 ?
 				       items[0].label : 0);
-				printf("    while True:\n");
+				printf("%s    while True:\n", fp);
 				if (nsj)
-					printf("        try:\n");
+					printf("%s        try:\n", fp);
 				start = 0;
 			}
 			{
@@ -4274,15 +4308,13 @@ int main(int argc, char **argv)
 					for (j = start + 1; j < nitems; j++)
 						if (items[j].kind == 1) { next = items[j].label; break; }
 					tbw_reset();
-					printf("%s        if pc == %d:\n", p4, lab);
+					printf("%s%s        if pc == %d:\n", fp, p4, lab);
 					if (lab == retlbl) {
 						/* хвост возврата: r0 = <значение>, затем выход */
 						for (j = start + 1;
 						     j < nitems && items[j].kind == 0; j++)
 							emit_stmt(items[j].n);
-						if (hasframe)
-							printf("%s            SP = fb - %d\n", p4, frame);
-						printf("%s            return a0\n", p4);
+						printf("%s%s            return a0\n", fp, p4);
 					} else {
 						int hit_sj = -1;
 						for (j = start + 1;
@@ -4297,13 +4329,13 @@ int main(int argc, char **argv)
 								for (si = 0; si < nsj; si++)
 									if (sj_node[si] == n) { hit_sj = si; break; }
 								if (hit_sj >= 0) {
-									printf("%s            _sjb = ", p4);
+									printf("%s%s            _sjb = ", fp, p4);
 									emit_expr(sj_buf[hit_sj], sj_buf[hit_sj]->ty);
-									printf("\n%s            _sj[_sjb] = (%d, SP, %d)\n",
-									    p4, sj_lab[hit_sj], hit_sj);
+									printf("\n%s%s            _sj[_sjb] = (%d, SP, %d)\n",
+									    fp, p4, sj_lab[hit_sj], hit_sj);
 									emit_sj_assign(sj_lhs[hit_sj], "0", ind);
-									printf("%s            pc = %d\n%s            continue\n",
-									    p4, sj_lab[hit_sj], p4);
+									printf("%s%s            pc = %d\n%s%s            continue\n",
+									    fp, p4, sj_lab[hit_sj], fp, p4);
 									j++;
 									break;
 								}
@@ -4315,12 +4347,12 @@ int main(int argc, char **argv)
 						} else if (lastgoto)
 							emit_stmt(lastgoto);   /* pc = ..; continue */
 						else if (j < nitems && items[j].kind == 1) {
-							printf("%s            pc = %d\n", p4, items[j].label);
+							printf("%s%s            pc = %d\n", fp, p4, items[j].label);
 						} else {
 							if (next < 0)
 								next = retlbl;
-							printf("%s            pc = %d\n", p4, next);
-							printf("%s            continue\n", p4);
+							printf("%s%s            pc = %d\n", fp, p4, next);
+							printf("%s%s            continue\n", fp, p4);
 						}
 					}
 					{
@@ -4331,22 +4363,33 @@ int main(int argc, char **argv)
 				}
 				if (nsj) {
 					int si;
-					printf("        except _LongJmp as _lj:\n");
-					printf("            _sje = _sj.get(_lj.buf)\n");
-					printf("            if _sje is None: raise\n");
-					printf("            pc = _sje[0]\n");
-					printf("            SP = _sje[1]\n");
+					printf("%s        except _LongJmp as _lj:\n", fp);
+					printf("%s            _sje = _sj.get(_lj.buf)\n", fp);
+					printf("%s            if _sje is None: raise\n", fp);
+					printf("%s            pc = _sje[0]\n", fp);
+					printf("%s            SP = _sje[1]\n", fp);
 					{
 						int first_sj = 1;
 						for (si = 0; si < nsj; si++) {
 							if (!sj_lhs[si])
 								continue;
-							printf("            %sif _sje[2] == %d:\n", first_sj ? "" : "el", si);
+							printf("%s            %sif _sje[2] == %d:\n", fp, first_sj ? "" : "el", si);
 							first_sj = 0;
-							emit_sj_assign(sj_lhs[si], "_lj.val", 16);
+							emit_sj_assign(sj_lhs[si], "_lj.val", hasframe ? 20 : 16);
 						}
 					}
-					printf("            continue\n");
+					printf("%s            continue\n", fp);
+				}
+			}
+			if (hasframe) {
+				printf("    finally:\n");
+				if (heapframe) {
+					printf("        _free(_hf)\n");
+				} else {
+					printf("        if _hf:\n");
+					printf("            _free(_hf)\n");
+					printf("        else:\n");
+					printf("            SP = _sp0\n");
 				}
 			}
 			if (fname[0] && strcmp(fname, "_main") == 0) {
@@ -4362,7 +4405,7 @@ int main(int argc, char **argv)
 	}
 	printf("\n# --- статика ---\n");
 	printf("SP = %lld\n", (static_end + 63) & ~63LL);
-	printf("HP = SP + (1 << 22)\n");
+	printf("HP = SP + (256 * 64)\n");
 	printf("_reserve(HP)                  # статика + стек\n");
 	printf("if _heap is not None: _heap.set_brk(HP)\n");
 	emit_statics();
